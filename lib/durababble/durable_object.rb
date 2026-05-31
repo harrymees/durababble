@@ -688,7 +688,7 @@ module Durababble
         invoke_remote_bidi(method_name, args:, kwargs:, lease: current, block: capture)
       rescue WorkflowRpc::StaleLease, WorkflowRpc::NodeUnavailable
         interacted = !!(captured && captured.interacted?)
-        raise if interacted || attempts >= 2
+        raise if interacted || attempts >= TRANSIENT_ROUTE_ATTEMPTS
 
         refreshed = @store.current_object_lease(object_type, durable_id)
         raise unless refreshed

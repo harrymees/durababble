@@ -32,7 +32,7 @@ module Durababble
     #: (store: untyped, workflows: untyped, objects: untyped, node_id: String, ?object_stream_host: ObjectStreamHost?, ?lease_seconds: Integer) -> void
     def initialize(store:, workflows:, objects:, node_id:, object_stream_host: nil, lease_seconds: ObjectStreamHost::DEFAULT_LEASE_SECONDS)
       @store = store
-      @objects = normalize_registry(objects, &:object_type)
+      @objects = Durababble.normalize_objects(objects)
       @node_id = node_id
       @object_stream_host = object_stream_host
       @lease_seconds = lease_seconds
@@ -140,16 +140,6 @@ module Durababble
       value.transform_keys(&:to_sym)
     end
 
-    #: (untyped) { (untyped) -> untyped } -> Hash[String, untyped]
-    def normalize_registry(registry, &name_for)
-      case registry
-      when Hash
-        registry.transform_keys(&:to_s)
-      else
-        Array(registry).to_h { |klass| [name_for.call(klass), klass] }
-      end
-    end
-
     # Wraps the server-side `BidiChannel` for an object conversation so the
     # handler fails fast when this node has lost the unified object lease.
     # `ObjectStreamHost` flips `entry.lost` in its renewal task; `send` raises
@@ -165,9 +155,11 @@ module Durababble
     # `interacted?`, `each`).
     class BidiLeaseChannel
       # How often a `receive` parked on the blocking read wakes to check whether
-      # the lease was lost. Short enough to tear a conversation down promptly on
-      # a hand-off, long enough not to busy-spin while waiting on a slow peer.
-      LOST_POLL_INTERVAL = 0.1 #: Float
+      # the lease was lost. Bounds detection latency for a hand-off that lands
+      # while a handler is parked waiting on the peer; 1s is well under the ~10s
+      # renewal cadence (and 30s lease), so loss is caught long before the lease
+      # would expire, while keeping idle-park wakeups cheap.
+      LOST_POLL_INTERVAL = 1.0 #: Float
       private_constant :LOST_POLL_INTERVAL
 
       #: (untyped, entry: ObjectStreamHost::Entry) -> void
