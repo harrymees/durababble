@@ -437,6 +437,8 @@ module Durababble
         invoke_query(method_name, args:, kwargs:, block:)
       elsif @object_class.exposed_streams.key?(method_name)
         open_object_stream(method_name, args:, kwargs:)
+      elsif @object_class.exposed_bidis.key?(method_name)
+        open_object_bidi(method_name, args:, kwargs:, block:)
       elsif (retry_policy = @object_class.exposed_commands[method_name])
         raise ArgumentError, "blocks cannot be passed to durable object command ##{method_name}: command arguments are serialized across nodes and blocks cannot be" if block
 
@@ -467,6 +469,7 @@ module Durababble
     def respond_to_missing?(method_name, include_private = false)
       @object_class.exposed_queries.key?(method_name) ||
         @object_class.exposed_streams.key?(method_name) ||
+        @object_class.exposed_bidis.key?(method_name) ||
         @object_class.exposed_commands.key?(method_name) || super
     end
 
@@ -606,13 +609,13 @@ module Durababble
     # worker has claimed the per-object lease, or raises `NoActiveLease` after
     # the wait window elapses. Re-upserts periodically so the activation row
     # stays pending across the wait. Exits early if the consumer cancelled.
-    #: (store: untyped, worker_pool: String, object_type: String, object_id: String, writer: untyped) -> Hash[String, Object?]
-    def pull_object_owner(store:, worker_pool:, object_type:, object_id:, writer:)
+    #: (store: untyped, worker_pool: String, object_type: String, object_id: String, ?writer: untyped) -> Hash[String, Object?]
+    def pull_object_owner(store:, worker_pool:, object_type:, object_id:, writer: nil)
       deadline = Time.now + STREAM_PULL_TIMEOUT
       next_upsert_at = Time.now
       attempt = 0
       loop do
-        raise WorkflowRpc::NoActiveLease, "stream cancelled before owner became available for #{object_type}/#{object_id}" if writer.cancelled?
+        raise WorkflowRpc::NoActiveLease, "stream cancelled before owner became available for #{object_type}/#{object_id}" if writer&.cancelled?
 
         if Time.now >= next_upsert_at
           store.upsert_target_activation(worker_pool:, target_kind: "object", target_type: object_type, target_id: object_id)
@@ -631,6 +634,91 @@ module Durababble
         delay = Backoff.exponential(attempt, step: STREAM_PULL_POLL_INTERVAL, factor: STREAM_PULL_POLL_BACKOFF_FACTOR, max: STREAM_PULL_POLL_MAX_INTERVAL)
         sleep(delay.clamp(0.0, [deadline - Time.now, 0.0].max))
       end
+    end
+
+    # A bidi conversation resolves an owner exactly like an object stream —
+    # live lease, then a local residency host (self-route so the server-side
+    # `with_lease` becomes the first owner), then a scheduler pull — but unlike
+    # a stream it is eager and interactive: there is no lazy `ResultStream`
+    # producer, so the caller's block runs synchronously against the live
+    # `BidiChannel` and `open_object_bidi` returns whatever the block returns
+    # (matching a plain method call). Bidi requires a block because the channel
+    # is the only handle to the conversation; there is nothing to hand back
+    # otherwise.
+    #: (Symbol, args: Array[Object?], kwargs: Hash[Symbol, Object?], block: Object?) -> Object?
+    def open_object_bidi(method_name, args:, kwargs:, block:)
+      raise ArgumentError, "durable object bidi ##{method_name} requires a block to drive the channel" unless block
+
+      object_type = @object_class.object_type
+      lease = @store.current_object_lease(object_type, @durable_id)
+      if lease
+        run_object_remote_bidi(method_name, args:, kwargs:, lease:, block:)
+      elsif (host = Durababble.local_stream_host)
+        synthetic = { "worker_id" => host.worker_id, "worker_pool" => host.worker_pool }
+        run_object_remote_bidi(method_name, args:, kwargs:, lease: synthetic, block:)
+      else
+        lease = pull_object_owner(store: @store, worker_pool: @worker_pool, object_type:, object_id: @durable_id)
+        run_object_remote_bidi(method_name, args:, kwargs:, lease:, block:)
+      end
+    end
+
+    # Drives the duplex conversation against the lease holder, returning the
+    # caller block's value. The bounded re-resolve mirrors the stream lane's,
+    # but the gate is the channel's own `interacted?` flag rather than an emit
+    # count: once the caller has sent or received a single frame the
+    # conversation is non-idempotent, so a `StaleLease`/`NodeUnavailable` after
+    # that point propagates. Before any interaction (e.g. a hand-off that lands
+    # between our lease lookup and the server's `with_lease`) we re-resolve the
+    # owner once and reconnect. The block is wrapped so we capture the live
+    # channel even when the failure unwinds through it.
+    #: (Symbol, args: Array[Object?], kwargs: Hash[Symbol, Object?], lease: Hash[String, Object?], block: Object?) -> Object?
+    def run_object_remote_bidi(method_name, args:, kwargs:, lease:, block:)
+      object_type = @object_class.object_type
+      durable_id = @durable_id
+      caller_block = block #: as Proc
+      attempts = 0
+      current = lease
+      begin
+        attempts += 1
+        captured = nil #: untyped
+        capture = lambda do |channel|
+          captured = channel
+          caller_block.call(channel)
+        end
+        invoke_remote_bidi(method_name, args:, kwargs:, lease: current, block: capture)
+      rescue WorkflowRpc::StaleLease, WorkflowRpc::NodeUnavailable
+        interacted = !!(captured && captured.interacted?)
+        raise if interacted || attempts >= 2
+
+        refreshed = @store.current_object_lease(object_type, durable_id)
+        raise unless refreshed
+
+        current = refreshed
+        retry
+      end
+    end
+
+    # Opens the `call_bidi` RPC on the owner node and runs the (capturing) block
+    # against the live `BidiChannel`. Resolves the lease's worker *identity* to a
+    # bare RPC address before building the client, same as the query/stream
+    # lanes. Translates a transport-level `Unavailable` into `NodeUnavailable` so
+    # the re-resolve in `run_object_remote_bidi` can treat a dead owner uniformly
+    # with a moved lease.
+    #: (Symbol, args: Array[Object?], kwargs: Hash[Symbol, Object?], lease: Hash[String, Object?], block: Proc) -> Object?
+    def invoke_remote_bidi(method_name, args:, kwargs:, lease:, block:)
+      worker_id = lease.fetch("worker_id").to_s
+      worker_pool = lease_worker_pool(lease)
+      client = @store.rpc_client_factory.call(WorkerIdentity.address_for(worker_id)) #: as untyped
+      client.call_bidi(
+        worker_pool:,
+        class_name: @object_class.object_type,
+        durable_object_id: @durable_id,
+        method: method_name.to_s,
+        args: { "args" => args, "kwargs" => kwargs },
+        &block
+      )
+    rescue Durababble::Rpc::Unavailable => e
+      raise WorkflowRpc::NodeUnavailable, e.message
     end
 
     #: (Symbol, args: Array[Object?], kwargs: Hash[Symbol, Object?], block: Object?) -> Object?

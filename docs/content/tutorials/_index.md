@@ -15,3 +15,4 @@ Tutorials currently available:
 
 - [Build A Durable Agent Loop](agent-loop.md) — write an LLM tool-calling agent whose conversation, tool calls, and file-system state all survive process restarts.
 - [Build A Durable Chat Room](chat-room.md) — build a multi-user room whose message log is durable and whose scheduled announcements resume after worker restarts.
+- [Build A Live Bidirectional Channel](bidi-channels.md) — play a number-guessing game over `expose_bidi`, where caller and object stream guesses and verdicts to each other across one live channel.
