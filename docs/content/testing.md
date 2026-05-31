@@ -111,4 +111,3 @@ raise "unexpected result" unless handle.result == { "payment_id" => "pay_card_12
 For fuller examples, see `test/durababble/workflow_test.rb`, `test/durababble/workflow_wait_test.rb`, `test/durababble/workflow_cancellation_test.rb`, and the end-to-end tests under `test/examples/`.
 
 Durababble's public testing helpers are still minimal: the reliable integration path is a real store plus a local worker. Helpers for isolated test stores, running workers to a condition, advancing timers, and asserting workflow/object history would be valuable. Contributions are welcome.
-
