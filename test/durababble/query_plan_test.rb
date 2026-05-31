@@ -611,6 +611,8 @@ class DurababbleQueryPlanTest < DurababbleTestCase
       },
       "claim_outbox" => {
         call: -> { store.claim_outbox(worker_id: "plan-worker", lease_seconds: 60) },
+        # PostgreSQL plans the CTE candidate probe on outbox_claim_idx, then
+        # joins that bounded candidate back to outbox by primary key for UPDATE.
         allowed_indexes: ["outbox_claim_idx", "outbox_pkey"],
       },
       "ack_outbox" => {

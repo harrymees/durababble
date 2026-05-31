@@ -98,6 +98,9 @@ module Durababble
       },
       "workflow lease lifecycle" => {
         methods: ["Store.claim_workflow", "Store.heartbeat", "Store.release_worker_leases!", "Store.steal_expired_leases!"],
+        # release_worker_leases! and steal_expired_leases! also release/reclaim
+        # durable object leases; the lifecycle coverage lists those real
+        # durable_objects indexes alongside the workflow lease indexes.
         indexes: ["workflows_pkey", "workflows_expired_lease_idx", "workflows_worker_lease_idx", "durable_objects_expired_lease_idx", "durable_objects_worker_lease_idx", "inbox_worker_lease_idx", "target_activations_worker_lease_idx"],
         assertions: ["primary-key lease updates", "expired lease index", "worker release index"],
         benchmarks: ["lease_heartbeat", "lease_conflict_check", "expired_workflow_lease_recovery"],
