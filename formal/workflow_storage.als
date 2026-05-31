@@ -859,8 +859,7 @@ pred completeWorkflow[wf: Workflow, worker: Worker, t: Time, tnext: Time] {
   preserveLeasesExcept[wf, t, tnext]
 }
 
-pred failOrFinishCancellationWorkflow[wf: Workflow, worker: lone Worker, status: WorkflowStatus, t: Time, tnext: Time] {
-  status in (Failed + Canceled)
+pred failOrFinishCancellationWorkflow[wf: Workflow, worker: lone Worker, status: Failed + Canceled, t: Time, tnext: Time] {
   some workflowStatus[wf, t]
   workflowStatus[wf, t] in (Pending + Running + Waiting + Canceling)
   some worker implies liveWorkflowLease[wf, worker, t]
@@ -1184,8 +1183,8 @@ pred step[t: Time, tnext: Time] {
   or some wf: Workflow, worker: Worker | completeWorkflow[wf, worker, t, tnext]
   or some wf: Workflow | requestWorkflowCancellation[wf, t, tnext]
   or some wf: Workflow | terminateWorkflow[wf, t, tnext]
-  or some wf: Workflow, status: WorkflowStatus | failOrFinishCancellationWorkflow[wf, none, status, t, tnext]
-  or some wf: Workflow, worker: Worker, status: WorkflowStatus | failOrFinishCancellationWorkflow[wf, worker, status, t, tnext]
+  or some wf: Workflow, status: Failed + Canceled | failOrFinishCancellationWorkflow[wf, none, status, t, tnext]
+  or some wf: Workflow, worker: Worker, status: Failed + Canceled | failOrFinishCancellationWorkflow[wf, worker, status, t, tnext]
   or some wf: Workflow, st: Step, worker: Worker | resumeReplayCompletedStep[wf, st, worker, t, tnext]
   or some f: Fence, wf: Workflow, token: FenceToken | acquireFence[f, wf, token, t, tnext]
   or some f: Fence, token: FenceToken, worker: Worker | completeFence[f, token, worker, t, tnext]
