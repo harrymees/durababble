@@ -192,7 +192,21 @@ module Durababble
       owner = @owner #: as untyped
       begin
         owner&.connection_pool&.disconnect!
+      rescue StandardError
+        # Pool already cleaned up or connection undefined — harmless.
       ensure
+        # Deregister the pool-manager entry so the anonymous connection class
+        # and the ~160 AR-internal relation subclasses it spawns become
+        # unreachable and can be GC'd.  remove_connection_pool disconnects the
+        # pool config but leaves the empty PoolManager shell in the handler's
+        # Concurrent::Map, so we delete it ourselves.  We reach the handler
+        # through the already-untyped `owner` reference to avoid Sorbet
+        # complaints about connection_handler not being in the AR RBI.
+        if owner.respond_to?(:name) && (conn_name = owner.name)
+          owner.connection_handler
+            .send(:connection_name_to_pool_manager)
+            .delete(conn_name)
+        end
         self.class.send(:remove_active_record_class_const, owner)
       end
     end
