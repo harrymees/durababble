@@ -164,11 +164,11 @@ Unavailable-style statuses are reserved for transport-level unavailability and a
 
 ## Wiring It Up
 
-Production workers need a reachable address. The [install instructions](install.md#workers-and-cluster-addresses) cover the `rpc_host` / `rpc_port` arguments to `Durababble::WorkerRuntime`. The short version:
+Production workers need a reachable address. The [install instructions](install.md#workers-and-cluster-addresses) cover the `rpc_host` / `rpc_port` arguments to `Durababble::Worker`. The short version:
 
 ```ruby
 Async do
-  runtime = Durababble::WorkerRuntime.start(
+  worker = Durababble::Worker.start(
     store:,
     workflows: [FulfillOrder],
     objects: [Account],
@@ -178,7 +178,7 @@ Async do
   )
   sleep
 ensure
-  runtime&.shutdown(timeout: 10)
+  worker&.shutdown(timeout: 10)
 end
 ```
 

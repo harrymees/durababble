@@ -8,6 +8,7 @@ class DurababbleWorkerTest < DurababbleTestCase
     include Durababble::TestSupport::FakeStoreCommandClaiming
 
     attr_reader :migrations, :claims, :resumed, :deliveries
+    attr_accessor :local_worker_id, :local_transient_handler, :local_stream_host
 
     def initialize(claims)
       @claims = claims.dup
@@ -15,6 +16,9 @@ class DurababbleWorkerTest < DurababbleTestCase
       @resumed = []
       @step_attempts = []
       @deliveries = []
+      @local_worker_id = nil
+      @local_transient_handler = nil
+      @local_stream_host = nil
     end
 
     def migrate!

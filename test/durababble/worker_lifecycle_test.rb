@@ -9,8 +9,8 @@ require "logger"
 class DurababbleWorkerLifecycleTest < DurababbleTestCase
   class RuntimeBranchStore
     attr_reader :closed, :released
-    # Owner-routing hooks the worker runtime sets on start and clears on stop.
-    attr_accessor :local_worker_id, :local_transient_handler
+    # Owner-routing trio the worker runtime sets on start and clears on stop.
+    attr_accessor :local_worker_id, :local_transient_handler, :local_stream_host
 
     def initialize(tick_results: [])
       @tick_results = tick_results.dup
@@ -181,17 +181,17 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
 
   test "requires either a store or database url" do
     assert_raises_matching(ArgumentError, /store: or database_url/) do
-      Durababble::WorkerRuntime.new(workflows: {}, worker_pool: "default")
+      Durababble::Worker.new(workflows: {}, worker_pool: "default")
     end
   end
 
   test "requires rpc address configuration" do
     store = RuntimeBranchStore.new
     assert_raises_matching(ArgumentError, /rpc_host/) do
-      Durababble::WorkerRuntime.new(store:, workflows: {}, worker_pool: "default", rpc_host: nil)
+      Durababble::Worker.new(store:, workflows: {}, worker_pool: "default", rpc_host: nil)
     end
     assert_raises_matching(ArgumentError, /rpc_port/) do
-      Durababble::WorkerRuntime.new(store:, workflows: {}, worker_pool: "default", rpc_port: nil)
+      Durababble::Worker.new(store:, workflows: {}, worker_pool: "default", rpc_port: nil)
     end
   end
 
@@ -199,13 +199,13 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
     store = RuntimeBranchStore.new
 
     assert_raises_matching(ArgumentError, /concurrency/) do
-      Durababble::WorkerRuntime.new(store:, workflows: {}, worker_pool: "default", concurrency: 0)
+      Durababble::Worker.new(store:, workflows: {}, worker_pool: "default", concurrency: 0)
     end
     assert_raises_matching(ArgumentError, /concurrency/) do
-      Durababble::WorkerRuntime.new(store:, workflows: {}, worker_pool: "default", concurrency: "many")
+      Durababble::Worker.new(store:, workflows: {}, worker_pool: "default", concurrency: "many")
     end
 
-    runtime = Durababble::WorkerRuntime.new(store:, workflows: {}, worker_pool: "default", concurrency: 3)
+    runtime = Durababble::Worker.new(store:, workflows: {}, worker_pool: "default", concurrency: 3)
     assert_equal 3, runtime.concurrency
   end
 
@@ -216,7 +216,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
       define_method(:ping) { true }
       expose_command :ping
     end
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store: RuntimeBranchStore.new,
       workflows: {},
       objects: [object],
@@ -239,22 +239,32 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
     assert_equal false, runtime.running?
   end
 
-  test "requires a caller-owned Async task to start" do
-    runtime = Durababble::WorkerRuntime.new(
+  test "starts its own reactor on a background thread when no Async task is active" do
+    runtime = Durababble::Worker.new(
       store: RuntimeBranchStore.new,
       workflows: {},
       worker_pool: "default",
+      poll_interval: 0.01,
       migrate: false,
     )
 
-    error = assert_raises(Durababble::ConfigurationError) { runtime.start }
-    assert_match(/active Async task/, error.message)
+    refute(Async::Task.current?, "test must run outside an ambient reactor")
+
+    assert_same(runtime, runtime.start)
+    assert_equal(true, runtime.running?)
+    assert_equal(runtime.rpc_address, Durababble::WorkerIdentity.address_for(runtime.worker_id))
+    assert_match(/\Adefault-[0-9a-f]{12}@#{Regexp.escape(runtime.rpc_address)}\z/, runtime.worker_id)
+
+    assert_equal(:stopped, runtime.shutdown(timeout: 1))
     assert_equal(false, runtime.running?)
+  ensure
+    runtime&.shutdown(timeout: 1)
+    runtime&.close
   end
 
   test "is idempotent when started more than once and stopped more than once" do
     store = RuntimeBranchStore.new
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store:,
       workflows: {},
       worker_pool: "default",
@@ -279,7 +289,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
 
   test "can run inside a caller-owned Async task" do
     store = AsyncLifecycleStore.new
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store:,
       workflows: {},
       worker_pool: "default",
@@ -304,7 +314,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
 
   test "records lease conflicts from the polling loop without releasing leases" do
     store = RuntimeBranchStore.new(tick_results: [Durababble::LeaseConflict.new("moved")])
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store:,
       workflows: {},
       worker_pool: "default",
@@ -324,7 +334,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
 
   test "records unexpected polling errors without closing caller stores" do
     store = RuntimeBranchStore.new(tick_results: [RuntimeError.new("boom")])
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store:,
       workflows: {},
       worker_pool: "default",
@@ -347,7 +357,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
     previous_logger = Durababble.logger
     Durababble.logger = Logger.new(log_output)
     store = RuntimeBranchStore.new(tick_results: [RuntimeError.new("boom"), RuntimeError.new("boom")])
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store:,
       workflows: {},
       worker_pool: "default",
@@ -364,7 +374,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
   end
 
   test "uses one pool-backed store for worker and rpc paths when it owns the store" do
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       database_url:,
       schema:,
       workflows: {},
@@ -396,7 +406,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
     end
     workflow_id = store.enqueue_workflow(name: workflow.name, input: {})
 
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store: runtime_store,
       workflows: { workflow.name => workflow },
       worker_pool: "default",
@@ -442,7 +452,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
       store.enqueue_workflow(name: workflow.name, input: { "id" => "b" }),
     ]
 
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store: runtime_store,
       workflows: { workflow.name => workflow },
       worker_pool: "default",
@@ -469,7 +479,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
   end
 
   test "waits for active work instead of spinning when queued deliveries arrive while saturated" do
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store: RuntimeBranchStore.new,
       workflows: {},
       worker_pool: "default",
@@ -491,7 +501,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
   end
 
   test "clears each active target after concurrently scheduled child work completes" do
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store: RuntimeBranchStore.new,
       workflows: {},
       worker_pool: "default",
@@ -538,7 +548,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
     end
     workflow_id = store.enqueue_workflow(name: workflow.workflow_name, input: { "object_id" => "object-1" })
 
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store: runtime_store,
       workflows: { workflow.workflow_name => workflow },
       objects: [object],
@@ -582,7 +592,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
     end
     workflow_id = store.enqueue_workflow(name: workflow.workflow_name, input: { "id" => "wf" })
 
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store: runtime_store,
       workflows: { workflow.workflow_name => workflow },
       worker_pool: "default",
@@ -626,7 +636,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
     end
     workflow_id = store.enqueue_workflow(name: workflow.name, input: {})
 
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store: runtime_store,
       workflows: { workflow.name => workflow },
       worker_pool: "default",
@@ -684,7 +694,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
     first_id = object.tell("shared", :append, 1, store:)
     second_id = object.tell("shared", :append, 2, store:)
 
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store: runtime_store,
       workflows: {},
       objects: [object],
@@ -721,7 +731,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
       store.enqueue_workflow(name: workflow.name, input: { "id" => "b" }),
     ]
 
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store: runtime_store,
       workflows: { workflow.name => workflow },
       worker_pool: "default",
@@ -778,7 +788,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
     end
     workflow_id = store.enqueue_workflow(name: workflow.name, input: {})
 
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store: runtime_store,
       workflows: { workflow.name => workflow },
       worker_pool: "default",
@@ -834,7 +844,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
       expose_command :record, retry: { maximum_attempts: 2, schedule: [0] }
     end
 
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store: runtime_store,
       workflows: {},
       objects: [blocking_object],
@@ -897,7 +907,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
     pool_workflow_id = store.enqueue_workflow(name: pool_workflow.name, input: {}, worker_pool: "pool-a")
     other_workflow_id = store.enqueue_workflow(name: other_workflow.name, input: {})
 
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store: runtime_store,
       workflows: { pool_workflow.name => pool_workflow },
       worker_pool: "pool-a",
@@ -927,7 +937,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
         { "approved_by" => reason }
       end
     end
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store: runtime_store,
       workflows: { workflow.workflow_name => workflow },
       worker_pool: "default",
@@ -981,7 +991,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
       end
     end
     observed_runtime_store = IdlePollObservedStore.new(runtime_store)
-    runtime = Durababble::WorkerRuntime.new(
+    runtime = Durababble::Worker.new(
       store: observed_runtime_store,
       workflows: { workflow.workflow_name => workflow },
       worker_pool: "pool-a",
@@ -1044,7 +1054,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
         { "approved_by" => reason }
       end
     end
-    runtime_a = Durababble::WorkerRuntime.new(
+    runtime_a = Durababble::Worker.new(
       store: runtime_store,
       workflows: { workflow.workflow_name => workflow },
       worker_pool: "pool-a",
@@ -1054,7 +1064,7 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
       rpc_port: 0,
     )
     runtime_b_store = Durababble::Store.connect(database_url:, schema:)
-    runtime_b = Durababble::WorkerRuntime.new(
+    runtime_b = Durababble::Worker.new(
       store: runtime_b_store,
       workflows: { workflow.workflow_name => workflow },
       worker_pool: "pool-a",

@@ -478,6 +478,10 @@ class DurababbleChildWorkflowTest < DurababbleTestCase
 
     test "durable object query cannot enqueue workflows through class helpers with #{backend.name}" do
       with_durababble_store(backend, "child_workflow_object_query_guard") do |store|
+        # Constructing a worker installs a local residency host on the store so
+        # the query activates the object locally and reaches the in-query guard;
+        # without it the read blocks waiting for an owner to claim the lease.
+        worker_for(backend, store, workflows: [], objects: [ObjectStarter])
         assert_raises_matching(Durababble::Error, /cannot start workflows from an exposed query/) do
           ObjectStarter.at("starter-query-guard", store:).forbidden_query_enqueue("from-query")
         end

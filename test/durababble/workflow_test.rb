@@ -390,7 +390,7 @@ class DurababbleWorkflowTest < DurababbleTestCase
       with_durababble_store(backend, "workflow_query_local_owner") do |store|
         store.migrate!
         reset_queryable_workflow_controls
-        runtime = Durababble::WorkerRuntime.new(
+        runtime = Durababble::Worker.new(
           store:,
           workflows: [ApiTestQueryableWorkflow],
           worker_pool: "default",
@@ -442,7 +442,7 @@ class DurababbleWorkflowTest < DurababbleTestCase
       with_durababble_store(backend, "workflow_query_remote_owner") do |store|
         store.migrate!
         reset_queryable_workflow_controls
-        runtime = Durababble::WorkerRuntime.new(
+        runtime = Durababble::Worker.new(
           store:,
           workflows: [ApiTestQueryableWorkflow],
           worker_pool: "default",
@@ -609,7 +609,7 @@ class DurababbleWorkflowTest < DurababbleTestCase
       with_durababble_store(backend, "workflow_query_context_isolation") do |store|
         store.migrate!
         reset_queryable_workflow_controls
-        runtime = Durababble::WorkerRuntime.new(
+        runtime = Durababble::Worker.new(
           store:,
           workflows: [ApiTestQueryableWorkflow],
           worker_pool: "default",
@@ -667,7 +667,7 @@ class DurababbleWorkflowTest < DurababbleTestCase
       with_durababble_store(backend, "workflow_query_durable_boundary_guard") do |store|
         store.migrate!
         reset_queryable_workflow_controls
-        runtime = Durababble::WorkerRuntime.new(
+        runtime = Durababble::Worker.new(
           store:,
           workflows: [ApiTestQueryableWorkflow],
           worker_pool: "default",

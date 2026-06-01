@@ -145,7 +145,7 @@ module Durababble
     end
 
     # Marks every held entry as lost, runs `on_destroy`, and releases each row.
-    # Called from `WorkerRuntime#stop_rpc_server` *before* the reactor interrupt
+    # Called from `Worker#stop_rpc_server` *before* the reactor interrupt
     # so any in-flight stream handlers see the loss and end with `StaleLease`.
     #: () -> Integer
     def evict_all!
@@ -163,7 +163,7 @@ module Durababble
       entries.size
     end
 
-    # Stops the renewal task. Called from `WorkerRuntime#stop_rpc_server` on
+    # Stops the renewal task. Called from `Worker#stop_rpc_server` on
     # the way out so the host has no live background work after shutdown.
     #: () -> void
     def stop!
@@ -289,9 +289,18 @@ module Durababble
         if materialize
           begin
             built = build_resident_instance(object_type:, object_id:, worker_pool:)
-            @mutex.synchronize do
-              entry = @entries[key] || raise(WorkflowRpc::NoActiveLease, "object lease for #{key.join("/")} is not held")
-              entry.instance = built
+            published = @mutex.synchronize do
+              entry = @entries[key]
+              entry.instance = built if entry
+              !!entry
+            end
+            unless published
+              # The lease was lost while we built the instance, so it can never
+              # be served. `on_load`/`on_create` may have acquired a real
+              # resource (DB handle, connection) — tear the orphan down before
+              # surfacing the lost lease so it does not leak.
+              run_on_destroy(built)
+              raise WorkflowRpc::NoActiveLease, "object lease for #{key.join("/")} is not held"
             end
             return built
           ensure
@@ -326,6 +335,15 @@ module Durababble
       return unless instance
 
       entry.instance = nil
+      run_on_destroy(instance)
+    end
+
+    # Best-effort `on_destroy` on a single instance. Never raises. Shared by
+    # `destroy_instance` and `ensure_instance`'s orphan-teardown path.
+    #: (untyped) -> void
+    def run_on_destroy(instance)
+      return unless instance
+
       instance.on_destroy if instance.respond_to?(:on_destroy)
     rescue StandardError => err
       Durababble.logger&.warn("ObjectStreamHost: on_destroy failed: #{err.class}: #{err.message}")
@@ -400,27 +418,33 @@ module Durababble
         sleep(@renew_interval)
         break if @mutex.synchronize { @stopping }
 
-        evict_idle_entries
-        snapshot = @mutex.synchronize { @entries.dup }
-        next if snapshot.empty?
+        # A failure on one tick (e.g. a transient store error) must not kill the
+        # loop — that would silently stop renewing every held lease and let them
+        # all expire. Log and continue; the `sleep` at the top of the next pass
+        # provides backoff before retrying.
+        begin
+          evict_idle_entries
+          snapshot = @mutex.synchronize { @entries.dup }
+          next if snapshot.empty?
 
-        with_dedicated_store_connection do |store|
-          snapshot.each do |key, entry|
-            next if entry.lost
+          with_dedicated_store_connection do |store|
+            snapshot.each do |key, entry|
+              next if entry.lost
 
-            renewed = store.renew_object_lease(
-              object_type: key[0],
-              object_id: key[1],
-              worker_id: @worker_id,
-              lease_seconds: @lease_seconds,
-            )
-            entry.lost = true unless renewed
+              renewed = store.renew_object_lease(
+                object_type: key[0],
+                object_id: key[1],
+                worker_id: @worker_id,
+                lease_seconds: @lease_seconds,
+              )
+              entry.lost = true unless renewed
+            end
           end
+        rescue StandardError => err
+          logger = Durababble.logger #: as untyped
+          logger&.error("ObjectStreamHost: renewal tick failed, will retry: #{err.class}: #{err.message}")
         end
       end
-    rescue StandardError => err
-      logger = Durababble.logger #: as untyped
-      logger&.error("ObjectStreamHost: renewal loop crashed: #{err.class}: #{err.message}")
     end
 
     # Detaches every idle entry (refcount 0, stamped, idle longer than
@@ -449,7 +473,7 @@ module Durababble
     end
 
     # Renewal writes run on a connection dedicated to this task so they do not
-    # contend with the worker loop's reactor connection (see `WorkerRuntime`).
+    # contend with the worker loop's reactor connection (see `Worker`).
     # Falls back to the store directly for doubles that don't implement it.
     #: () { (untyped) -> void } -> void
     def with_dedicated_store_connection(&block)
