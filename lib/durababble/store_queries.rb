@@ -98,7 +98,10 @@ module Durababble
       },
       "workflow lease lifecycle" => {
         methods: ["Store.claim_workflow", "Store.heartbeat", "Store.release_worker_leases!", "Store.steal_expired_leases!"],
-        indexes: ["workflows_pkey", "workflows_expired_lease_idx", "workflows_worker_lease_idx", "inbox_worker_lease_idx", "target_activations_worker_lease_idx"],
+        # release_worker_leases! and steal_expired_leases! also release/reclaim
+        # durable object leases; the lifecycle coverage lists those real
+        # durable_objects indexes alongside the workflow lease indexes.
+        indexes: ["workflows_pkey", "workflows_expired_lease_idx", "workflows_worker_lease_idx", "durable_objects_expired_lease_idx", "durable_objects_worker_lease_idx", "inbox_expired_lease_idx", "inbox_worker_lease_idx", "target_activations_worker_lease_idx"],
         assertions: ["primary-key lease updates", "expired lease index", "worker release index"],
         benchmarks: ["lease_heartbeat", "lease_conflict_check", "expired_workflow_lease_recovery"],
       },
@@ -928,6 +931,19 @@ module Durababble
       SQL
     end
 
+    # Reset stale running inbox rows whose lease expired without being completed
+    # or released. A worker crashing mid-claim_inbox_messages leaves the row in
+    # status='running' with a locked_until in the past; without this sweep it
+    # stays stuck forever because steal_expired_leases! is the only broad expiry
+    # path and it previously only covered workflows and durable objects.
+    define(:pg_steal_expired_inbox_leases, backend: :postgres) do |store|
+      <<~SQL.chomp
+        UPDATE #{table(store, "inbox")}
+        SET status = 'pending', locked_by = NULL, locked_until = NULL, updated_at = now()
+        WHERE status = 'running' AND locked_until < $1::timestamptz
+      SQL
+    end
+
     # Graceful release of every object lease this worker still owns. Called from
     # release_worker_leases! on shutdown.
     define(:pg_release_worker_object_leases, backend: :postgres) do |store|
@@ -1596,6 +1612,15 @@ module Durababble
         UPDATE #{table(store, "durable_objects")}
         SET locked_by = NULL, locked_until = NULL, updated_at = NOW(6)
         WHERE locked_by IS NOT NULL AND locked_until < ?
+      SQL
+    end
+
+    # MySQL mirror of pg_steal_expired_inbox_leases.
+    define(:mysql_steal_expired_inbox_leases, backend: :mysql) do |store|
+      <<~SQL.chomp
+        UPDATE #{table(store, "inbox")} FORCE INDEX (#{index_name(store, "inbox", "expired_lease")})
+        SET status = 'pending', locked_by = NULL, locked_until = NULL, updated_at = NOW(6)
+        WHERE status = 'running' AND locked_until < ?
       SQL
     end
 

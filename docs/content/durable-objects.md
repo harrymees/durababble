@@ -86,7 +86,7 @@ object_result
 
 Durable objects can expose methods to callers. You first expose a method on the durable object, and then using a handle to the object, you can call that method from any other process in the system.
 
-There are two kinds of methods that can be exposed: simple RPCs, and command RPCs. The two make opposite cost-versus-guarantees trade-offs — see [Simple RPCs vs Command RPCs](cluster-rpc.md#simple-rpcs-vs-command-rpcs) for a side-by-side comparison.
+Most exposed methods are one of two request/response kinds: simple RPCs and command RPCs. The two make opposite cost-versus-guarantees trade-offs — see [Simple RPCs vs Command RPCs](cluster-rpc.md#simple-rpcs-vs-command-rpcs) for a side-by-side comparison. Beyond request/response, an object can also hold a **live bidirectional channel** with `expose_bidi`, where the caller and the object stream values back and forth over one long-lived connection — see [Live Bidirectional Channels](#live-bidirectional-channels).
 
 Simple RPCs are run in parallel and are not expected to ever mutate state on the object. They are not recorded durably, and so they can be lost. Use simple RPCs for reads, for things you need to be really cheap, or for situations where the object is the "owner" of another resource under the hood that does not record durable state in the durable object itself.
 
@@ -126,6 +126,64 @@ channel = Channel.at("durable-execution-discussions")
 channel.append({ "from" => "harry", "body" => "ship it" })
 channel.recent
 ```
+
+## Live Bidirectional Channels
+
+Simple RPCs and command RPCs are both one-shot request/response: the caller asks once and the object answers once. Some interactions are instead a _conversation_, where each side's next move depends on what the other just said — a wizard that walks a caller through steps, an agent loop that streams partial output and waits for approval, or a custom realtime protocol bridged from a browser WebSocket. `expose_bidi` opens a **live bidirectional channel** for exactly this: one long-lived connection where the caller and the object both `emit` and `receive` whenever they have something to say.
+
+`expose_bidi` registers a method whose **first positional argument is the live channel**; any declared arguments the caller supplies follow it. The handler runs in a **query context** — `current_state` is readable, but durable mutations (`update_state`, `schedule_wake`, starting workflows) raise — so per-conversation bookkeeping lives in plain locals, and durable writes belong in a separate `expose_command`. The conversation is pinned to whichever node holds the object's lease and runs over the same gRPC mesh as every other object call.
+
+```ruby
+class Negotiation < Durababble::DurableObject
+  object_type "negotiation"
+
+  def initialize_state
+    { "floor" => 0 }
+  end
+
+  expose_command def set_floor(amount)
+    update_state(current_state.merge("floor" => Integer(amount)))
+  end
+
+  expose_bidi def haggle(channel)
+    floor = current_state.fetch("floor")
+    while (offer = channel.receive)        # block until the caller sends; nil at clean EOF
+      if offer >= floor
+        channel.emit({ "deal" => offer })  # push one value back to the caller
+        break
+      end
+      channel.emit({ "counter" => floor }) # ...and keep talking otherwise
+    end
+  end
+end
+```
+
+Inside the handler the channel is a symmetric duplex:
+
+- `channel.emit(value)` (or `channel << value`) pushes one value to the peer.
+- `channel.receive` blocks until the peer sends the next value, returning `nil` once the peer half-closes (a clean end-of-stream). A transmitted `nil` is a real value and is distinct from EOF.
+- `channel.each` iterates received values until EOF, for the push-style case where the object just consumes.
+- `channel.close_send` (aliased `close_write`) half-closes the send direction while leaving receive open; `closed?`, `eof?`, and `cancelled?` report channel state.
+
+A bidi channel does not have to be turn-based. Either side can talk whenever it wants, so an object can also just push a sequence and hang up — **returning from the handler half-closes its send direction**, which the caller observes as a clean end-of-stream.
+
+The caller opens a conversation by calling the exposed method on a handle **with a block**. The channel is the only handle to the conversation, so the block is required; whatever the block returns becomes the return value of the call, exactly like an ordinary method. That return value is computed locally and never crosses the wire — only the values you `emit` and `receive` do. Because `receive` parks a fiber, the caller must drive the channel from inside an `Async` reactor.
+
+```ruby
+deal = negotiation.haggle do |channel|
+  offer = 100
+  loop do
+    channel.emit(offer)
+    reply = channel.receive
+    break reply.fetch("deal") if reply.key?("deal")
+    offer = reply.fetch("counter") # meet the object's floor and try again
+  end
+end
+```
+
+Values you `emit` and `receive` cross the wire with the same serialization as command arguments, so keep them to plain JSON-ish data: strings, numbers, booleans, `nil`, arrays, and hashes.
+
+Because the conversation lives on the lease holder, losing that lease tears it down with `Durababble::WorkflowRpc::StaleLease`. If the lease moves _before_ either side has exchanged a single frame, the caller transparently re-resolves the new owner once and reconnects, so a hand-off in that gap is invisible. Once any frame has crossed — the conversation is no longer idempotent — a `StaleLease` propagates so the caller can decide how to recover. The [Bidirectional Channel tutorial](tutorials/bidi-channels.md) builds a complete example that bridges a browser WebSocket straight onto a bidi channel.
 
 ## Starting Workflows From Objects
 

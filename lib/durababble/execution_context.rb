@@ -8,6 +8,7 @@ Fiber.attr_accessor(:durababble_step_context) unless Fiber.method_defined?(:dura
 Fiber.attr_accessor(:durababble_object_command_context) unless Fiber.method_defined?(:durababble_object_command_context)
 Fiber.attr_accessor(:durababble_object_query_context) unless Fiber.method_defined?(:durababble_object_query_context)
 Fiber.attr_accessor(:durababble_stream_writer) unless Fiber.method_defined?(:durababble_stream_writer)
+Fiber.attr_accessor(:durababble_bidi_channel) unless Fiber.method_defined?(:durababble_bidi_channel)
 Fiber.attr_accessor(:durababble_workflow_query_context) unless Fiber.method_defined?(:durababble_workflow_query_context)
 
 module Durababble
@@ -26,18 +27,20 @@ module Durababble
     class << self
       #: () -> WorkflowExecution?
       def current
-        fiber = Fiber.current #: as untyped
-        fiber.durababble_workflow_execution #: as WorkflowExecution?
+        fiber = Fiber.current
+        fiber.durababble_workflow_execution
       end
 
       #: (Object?) { () -> Object? } -> Object?
       def with_current(execution, &block)
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         previous = fiber.durababble_workflow_execution
         fiber.durababble_workflow_execution = execution
-        block.call
-      ensure
-        fiber.durababble_workflow_execution = previous
+        begin
+          block.call
+        ensure
+          fiber.durababble_workflow_execution = previous
+        end
       end
     end
   end
@@ -46,18 +49,20 @@ module Durababble
     class << self
       #: () -> StepContext?
       def current
-        fiber = Fiber.current #: as untyped
-        fiber.durababble_step_context #: as StepContext?
+        fiber = Fiber.current
+        fiber.durababble_step_context
       end
 
       #: (StepContext?) { () -> Object? } -> Object?
       def with_current(context, &block)
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         previous = fiber.durababble_step_context
         fiber.durababble_step_context = context
-        block.call
-      ensure
-        fiber.durababble_step_context = previous
+        begin
+          block.call
+        ensure
+          fiber.durababble_step_context = previous
+        end
       end
     end
   end
@@ -66,18 +71,20 @@ module Durababble
     class << self
       #: () -> Object?
       def current
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         fiber.durababble_object_command_context
       end
 
       #: (Object?) { () -> Object? } -> Object?
       def with_current(object, &block)
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         previous = fiber.durababble_object_command_context
         fiber.durababble_object_command_context = object
-        block.call
-      ensure
-        fiber.durababble_object_command_context = previous
+        begin
+          block.call
+        ensure
+          fiber.durababble_object_command_context = previous
+        end
       end
     end
   end
@@ -89,20 +96,48 @@ module Durababble
   # whether the consumer has gone away.
   module StreamExecutionContext
     class << self
-      #: () -> untyped
+      #: () -> Cancellable?
       def current
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         fiber.durababble_stream_writer
       end
 
-      #: (untyped) { () -> Object? } -> Object?
+      #: (Cancellable?) { () -> Object? } -> Object?
       def with_current(writer, &block)
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         previous = fiber.durababble_stream_writer
         fiber.durababble_stream_writer = writer
-        block.call
-      ensure
-        fiber.durababble_stream_writer = previous
+        begin
+          block.call
+        ensure
+          fiber.durababble_stream_writer = previous
+        end
+      end
+    end
+  end
+
+  # Points at the active `BidiChannel` (or lease-checking wrapper) for an
+  # exposed_bidi handler. Mirrors `StreamExecutionContext`: the handler body runs
+  # in the same fiber that owns the channel, so `Durababble.bidi_cancelled?` can
+  # read it to learn whether the caller hung up or the lease was lost.
+  module BidiExecutionContext
+    class << self
+      #: () -> Cancellable?
+      def current
+        fiber = Fiber.current
+        fiber.durababble_bidi_channel
+      end
+
+      #: (Cancellable?) { () -> Object? } -> Object?
+      def with_current(channel, &block)
+        fiber = Fiber.current
+        previous = fiber.durababble_bidi_channel
+        fiber.durababble_bidi_channel = channel
+        begin
+          block.call
+        ensure
+          fiber.durababble_bidi_channel = previous
+        end
       end
     end
   end
@@ -111,18 +146,20 @@ module Durababble
     class << self
       #: () -> bool
       def current
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         !!fiber.durababble_workflow_query_context
       end
 
       #: (bool) { () -> Object? } -> Object?
       def with_current(context, &block)
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         previous = fiber.durababble_workflow_query_context
         fiber.durababble_workflow_query_context = context
-        block.call
-      ensure
-        fiber.durababble_workflow_query_context = previous
+        begin
+          block.call
+        ensure
+          fiber.durababble_workflow_query_context = previous
+        end
       end
     end
   end
@@ -131,18 +168,20 @@ module Durababble
     class << self
       #: () -> Object?
       def current
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         fiber.durababble_object_query_context
       end
 
       #: (Object?) { () -> Object? } -> Object?
       def with_current(object, &block)
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         previous = fiber.durababble_object_query_context
         fiber.durababble_object_query_context = object
-        block.call
-      ensure
-        fiber.durababble_object_query_context = previous
+        begin
+          block.call
+        ensure
+          fiber.durababble_object_query_context = previous
+        end
       end
     end
   end
@@ -156,9 +195,10 @@ module Durababble
       object_context = ObjectCommandExecutionContext.current
       object_query_context = ObjectQueryExecutionContext.current
       stream_writer = StreamExecutionContext.current
+      bidi_channel = BidiExecutionContext.current
       if task.transient?
         execution = WorkflowExecutionContext.current
-        return super(&block) unless execution || step_context || query_context || object_context || object_query_context || stream_writer
+        return super(&block) unless execution || step_context || query_context || object_context || object_query_context || stream_writer || bidi_channel
 
         return super do
           WorkflowExecutionContext.with_current(nil) do
@@ -166,7 +206,9 @@ module Durababble
               WorkflowQueryContext.with_current(query_context) do
                 ObjectCommandExecutionContext.with_current(object_context) do
                   ObjectQueryExecutionContext.with_current(object_query_context) do
-                    StreamExecutionContext.with_current(stream_writer) { block.call }
+                    StreamExecutionContext.with_current(stream_writer) do
+                      BidiExecutionContext.with_current(bidi_channel) { block.call }
+                    end
                   end
                 end
               end
@@ -176,7 +218,7 @@ module Durababble
       end
 
       execution = WorkflowExecutionContext.current
-      return super(&block) unless execution || step_context || query_context || object_context || object_query_context || stream_writer
+      return super(&block) unless execution || step_context || query_context || object_context || object_query_context || stream_writer || bidi_channel
 
       workflow_task = self #: as untyped
       execution&.register_workflow_task(workflow_task)
@@ -186,7 +228,9 @@ module Durababble
             WorkflowQueryContext.with_current(query_context) do
               ObjectCommandExecutionContext.with_current(object_context) do
                 ObjectQueryExecutionContext.with_current(object_query_context) do
-                  StreamExecutionContext.with_current(stream_writer) { block.call }
+                  StreamExecutionContext.with_current(stream_writer) do
+                    BidiExecutionContext.with_current(bidi_channel) { block.call }
+                  end
                 end
               end
             end

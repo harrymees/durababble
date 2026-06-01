@@ -38,7 +38,7 @@ sig WorkflowCommand {
 sig CommandShape {}
 
 abstract sig WorkflowStatus {}
-one sig Pending, Running, Waiting, Canceling, Completed, Failed, Canceled extends WorkflowStatus {}
+one sig Pending, Running, Waiting, Canceling, Completed, Failed, Canceled, Terminated extends WorkflowStatus {}
 
 abstract sig StepStatus {}
 one sig StepScheduled, StepRunning, StepWaiting, StepCompleted, StepFailed, StepCanceled extends StepStatus {}
@@ -163,18 +163,18 @@ sig OutboxAck {
 }
 
 pred terminal[s: WorkflowStatus] {
-  s in (Completed + Canceled)
+  s in (Completed + Canceled + Terminated)
 }
 
 pred terminalWorkflow[wf: Workflow, t: Time] {
   some workflowStatus[wf, t]
-  workflowStatus[wf, t] in (Completed + Canceled)
+  workflowStatus[wf, t] in (Completed + Canceled + Terminated)
   or (workflowStatus[wf, t] = Failed and no workflowNextRun[wf, t])
 }
 
 pred closedWorkflow[wf: Workflow, t: Time] {
   some workflowStatus[wf, t]
-  workflowStatus[wf, t] in (Completed + Canceled)
+  workflowStatus[wf, t] in (Completed + Canceled + Terminated)
 }
 
 fun workflowStatus[w: Workflow, t: Time]: set WorkflowStatus {
@@ -497,6 +497,35 @@ pred preserveLeasesExcept[wf: lone Workflow, t: Time, tnext: Time] {
     (some l2: LeaseRow | l2.lr_workflow = w and l2.lr_worker = worker and l2.lr_expiresAt = exp and l2.lr_time = tnext)
 }
 
+pred terminalDependentCleanup[wf: Workflow, final: WorkflowStatus, t: Time, tnext: Time] {
+  all st: Step | st.step_workflow != wf implies stepSame[st, t, tnext]
+  all st: Step | st.step_workflow = wf implies {
+    no stepStatus[st, t] implies no stepStatus[st, tnext]
+    final = Failed and stepStatus[st, t] = StepRunning implies stepStatus[st, tnext] = StepFailed
+    some stepStatus[st, t] and (
+      stepStatus[st, t] in (StepScheduled + StepWaiting)
+      or (final != Failed and stepStatus[st, t] = StepRunning)
+    ) implies stepStatus[st, tnext] = StepCanceled
+    some stepStatus[st, t] and stepStatus[st, t] not in (StepScheduled + StepRunning + StepWaiting) implies stepSame[st, t, tnext]
+  }
+  all att: Attempt | att.attempt_step.step_workflow != wf implies attemptSame[att, t, tnext]
+  all att: Attempt | att.attempt_step.step_workflow = wf implies {
+    no attemptStatus[att, t] implies no attemptStatus[att, tnext]
+    final = Failed and attemptStatus[att, t] = AttemptRunning implies attemptStatus[att, tnext] = AttemptFailed
+    some attemptStatus[att, t] and (
+      attemptStatus[att, t] = AttemptWaiting
+      or (final != Failed and attemptStatus[att, t] = AttemptRunning)
+    ) implies attemptStatus[att, tnext] = AttemptCanceled
+    some attemptStatus[att, t] and attemptStatus[att, t] not in (AttemptRunning + AttemptWaiting) implies attemptSame[att, t, tnext]
+  }
+  all wt: Wait | wt.wait_step.step_workflow != wf implies waitSame[wt, t, tnext]
+  all wt: Wait | wt.wait_step.step_workflow = wf implies {
+    no waitStatus[wt, t] implies no waitStatus[wt, tnext]
+    waitStatus[wt, t] = WaitPending implies waitStatus[wt, tnext] = WaitCanceled
+    some waitStatus[wt, t] and waitStatus[wt, t] != WaitPending implies waitSame[wt, t, tnext]
+  }
+}
+
 pred enqueueWorkflow[wf: Workflow, t: Time, tnext: Time] {
   -- [DURABABBLE-WF-1] Enqueue persists a pending workflow before any worker can claim it.
   no workflowStatus[wf, t]
@@ -815,19 +844,22 @@ pred wakeWait[wf: Workflow, st: Step, att: lone Attempt, wait: Wait, trigger: Wa
 pred completeWorkflow[wf: Workflow, worker: Worker, t: Time, tnext: Time] {
   liveWorkflowLease[wf, worker, t]
   workflowStatus[wf, t] = Running
-  all st: Step | st.step_workflow = wf and some stepStatus[st, t] implies stepStatus[st, t] = StepCompleted
-  all att: Attempt | att.attempt_step.step_workflow = wf and some attemptStatus[att, t] implies attemptStatus[att, t] not in (AttemptRunning + AttemptWaiting)
-  no wt: Wait | wt.wait_step.step_workflow = wf and waitStatus[wt, t] = WaitPending
   workflowStatus[wf, tnext] = Completed
   workflowCancelSame[wf, t, tnext]
+  no workflowNextRun[wf, tnext]
   no l: LeaseRow | l.lr_workflow = wf and l.lr_time = tnext
   one c: DurableCommit | c.commit_workflow = wf and c.commit_worker = worker and c.commit_kind = WorkflowCommit and c.commit_time = t
-  unchangedExcept[wf, none, none, none, none, none, none, none, t, tnext]
+  all other: Workflow - wf | workflowSame[other, t, tnext]
+  terminalDependentCleanup[wf, Completed, t, tnext]
+  all f: Fence | fenceSame[f, t, tnext]
+  all o: OutboxMessage | outboxSame[o, t, tnext]
+  all c: InboxCommand | commandSame[c, t, tnext]
+  all target: InboxTarget | targetActivationSame[target, t, tnext]
+  all cmd: WorkflowCommand | commandHistorySame[cmd, t, tnext]
   preserveLeasesExcept[wf, t, tnext]
 }
 
-pred failOrFinishCancellationWorkflow[wf: Workflow, worker: lone Worker, status: WorkflowStatus, t: Time, tnext: Time] {
-  status in (Failed + Canceled)
+pred failOrFinishCancellationWorkflow[wf: Workflow, worker: lone Worker, status: Failed + Canceled, t: Time, tnext: Time] {
   some workflowStatus[wf, t]
   workflowStatus[wf, t] in (Pending + Running + Waiting + Canceling)
   some worker implies liveWorkflowLease[wf, worker, t]
@@ -837,33 +869,13 @@ pred failOrFinishCancellationWorkflow[wf: Workflow, worker: lone Worker, status:
   status = Canceled and some workflowCancelRequestedAt[wf, t] implies workflowCancelSame[wf, t, tnext]
   status = Canceled and no workflowCancelRequestedAt[wf, t] implies workflowCancelRequestedAt[wf, tnext] = t
   no l: LeaseRow | l.lr_workflow = wf and l.lr_time = tnext
-  status = Failed implies unchangedExcept[wf, none, none, none, none, none, none, none, t, tnext]
-  status = Canceled implies {
-    all other: Workflow - wf | workflowSame[other, t, tnext]
-    all st: Step | st.step_workflow != wf implies stepSame[st, t, tnext]
-    all st: Step | st.step_workflow = wf implies {
-      no stepStatus[st, t] implies no stepStatus[st, tnext]
-      some stepStatus[st, t] and stepStatus[st, t] in (StepScheduled + StepRunning + StepWaiting) implies stepStatus[st, tnext] = StepCanceled
-      some stepStatus[st, t] and stepStatus[st, t] not in (StepScheduled + StepRunning + StepWaiting) implies stepSame[st, t, tnext]
-    }
-    all att: Attempt | att.attempt_step.step_workflow != wf implies attemptSame[att, t, tnext]
-    all att: Attempt | att.attempt_step.step_workflow = wf implies {
-      no attemptStatus[att, t] implies no attemptStatus[att, tnext]
-      some attemptStatus[att, t] and attemptStatus[att, t] in (AttemptRunning + AttemptWaiting) implies attemptStatus[att, tnext] = AttemptCanceled
-      some attemptStatus[att, t] and attemptStatus[att, t] not in (AttemptRunning + AttemptWaiting) implies attemptSame[att, t, tnext]
-    }
-    all wt: Wait | wt.wait_step.step_workflow != wf implies waitSame[wt, t, tnext]
-    all wt: Wait | wt.wait_step.step_workflow = wf implies {
-      no waitStatus[wt, t] implies no waitStatus[wt, tnext]
-      waitStatus[wt, t] = WaitPending implies waitStatus[wt, tnext] = WaitCanceled
-      some waitStatus[wt, t] and waitStatus[wt, t] != WaitPending implies waitSame[wt, t, tnext]
-    }
-    all f: Fence | fenceSame[f, t, tnext]
-    all o: OutboxMessage | outboxSame[o, t, tnext]
-    all c: InboxCommand | commandSame[c, t, tnext]
-    all target: InboxTarget | targetActivationSame[target, t, tnext]
-    all cmd: WorkflowCommand | commandHistorySame[cmd, t, tnext]
-  }
+  all other: Workflow - wf | workflowSame[other, t, tnext]
+  terminalDependentCleanup[wf, status, t, tnext]
+  all f: Fence | fenceSame[f, t, tnext]
+  all o: OutboxMessage | outboxSame[o, t, tnext]
+  all c: InboxCommand | commandSame[c, t, tnext]
+  all target: InboxTarget | targetActivationSame[target, t, tnext]
+  all cmd: WorkflowCommand | commandHistorySame[cmd, t, tnext]
   preserveLeasesExcept[wf, t, tnext]
 }
 
@@ -912,6 +924,48 @@ pred requestWorkflowCancellation[wf: Workflow, t: Time, tnext: Time] {
   all cmd: WorkflowCommand | commandHistorySame[cmd, t, tnext]
   workflowStatus[wf, t] = Running implies preserveLeasesExcept[none, t, tnext]
   workflowStatus[wf, t] != Running implies preserveLeasesExcept[wf, t, tnext]
+}
+
+pred terminateWorkflow[wf: Workflow, t: Time, tnext: Time] {
+  -- [DURABABBLE-WF-1] Operator hard termination is a terminal state distinct
+  -- from cooperative cancellation: it clears runnable deadlines and leases,
+  -- cancels live workflow work, dead-letters queued workflow inbox commands,
+  -- and removes the workflow target activation without running cleanup steps.
+  some workflowStatus[wf, t]
+  not terminalWorkflow[wf, t]
+  workflowStatus[wf, tnext] = Terminated
+  no workflowNextRun[wf, tnext]
+  workflowCancelSame[wf, t, tnext]
+  no l: LeaseRow | l.lr_workflow = wf and l.lr_time = tnext
+
+  all other: Workflow - wf | workflowSame[other, t, tnext]
+  terminalDependentCleanup[wf, Terminated, t, tnext]
+  all f: Fence | fenceSame[f, t, tnext]
+  all o: OutboxMessage | outboxSame[o, t, tnext]
+  all c: InboxCommand | {
+    c.command_target.target_kind = WorkflowInbox and c.command_target.target_workflow = wf implies {
+      no commandStatus[c, t] implies no commandStatus[c, tnext]
+      (
+        commandStatus[c, t] = CommandPending
+        or commandStatus[c, t] = CommandRunning
+        or commandStatus[c, t] = CommandFailed
+      ) implies {
+        commandStatus[c, tnext] = CommandDeadLettered
+        no ((command_row.c) & (command_time.tnext)).command_owner
+        no ((command_row.c) & (command_time.tnext)).command_expiresAt
+      }
+      (commandStatus[c, t] = CommandCompleted or commandStatus[c, t] = CommandDeadLettered) implies commandSame[c, t, tnext]
+    }
+    not (c.command_target.target_kind = WorkflowInbox and c.command_target.target_workflow = wf) implies commandSame[c, t, tnext]
+  }
+  all target: InboxTarget | {
+    target.target_kind = WorkflowInbox and target.target_workflow = wf implies {
+      no r: TargetActivationRow | r.activation_target = target and r.activation_time = tnext
+    }
+    not (target.target_kind = WorkflowInbox and target.target_workflow = wf) implies targetActivationSame[target, t, tnext]
+  }
+  all cmd: WorkflowCommand | commandHistorySame[cmd, t, tnext]
+  preserveLeasesExcept[wf, t, tnext]
 }
 
 pred resumeReplayCompletedStep[wf: Workflow, st: Step, worker: Worker, t: Time, tnext: Time] {
@@ -1128,8 +1182,9 @@ pred step[t: Time, tnext: Time] {
   or some wf: Workflow, st: Step, att: Attempt, wait: Wait, trigger: WaitTrigger | wakeWait[wf, st, att, wait, trigger, t, tnext]
   or some wf: Workflow, worker: Worker | completeWorkflow[wf, worker, t, tnext]
   or some wf: Workflow | requestWorkflowCancellation[wf, t, tnext]
-  or some wf: Workflow, status: WorkflowStatus | failOrFinishCancellationWorkflow[wf, none, status, t, tnext]
-  or some wf: Workflow, worker: Worker, status: WorkflowStatus | failOrFinishCancellationWorkflow[wf, worker, status, t, tnext]
+  or some wf: Workflow | terminateWorkflow[wf, t, tnext]
+  or some wf: Workflow, status: Failed + Canceled | failOrFinishCancellationWorkflow[wf, none, status, t, tnext]
+  or some wf: Workflow, worker: Worker, status: Failed + Canceled | failOrFinishCancellationWorkflow[wf, worker, status, t, tnext]
   or some wf: Workflow, st: Step, worker: Worker | resumeReplayCompletedStep[wf, st, worker, t, tnext]
   or some f: Fence, wf: Workflow, token: FenceToken | acquireFence[f, wf, token, t, tnext]
   or some f: Fence, token: FenceToken, worker: Worker | completeFence[f, token, worker, t, tnext]
@@ -1160,7 +1215,7 @@ assert atMostOneLiveOwner {
 
 /**
  * [DURABABBLE-WF-1] Terminal workflow states do not mutate after completion,
- * final failure, or cancellation.
+ * final failure, cancellation, or hard termination.
  */
 assert terminalStatesDoNotMutate {
   all wf: Workflow, t: Time - last |
@@ -1329,9 +1384,9 @@ assert inboxClaimsRequireExistingRows {
 }
 
 /**
- * [DURABABBLE-WF-1] Completed/canceled workflows cannot retain unfinished step,
- * attempt, or wait rows. Failed rows are terminal when they have no retry
- * deadline, but may retain diagnostic incomplete work.
+ * [DURABABBLE-WF-1] Terminal workflows cannot retain unfinished step, attempt,
+ * or wait rows. Failed rows are terminal when they have no retry deadline, but
+ * may retain diagnostic failed/canceled work.
  */
 assert terminalWorkflowsHaveNoIncompleteWork {
   all wf: Workflow, t: Time |
@@ -1348,6 +1403,26 @@ pred exampleWorkflowCompletes {
     claimWorkflow[wf, worker, first.next, first.next.next]
     completeWorkflow[wf, worker, first.next.next, first.next.next.next]
     workflowStatus[wf, first.next.next.next] = Completed
+  }
+}
+
+pred exampleCompletionCleansDeferredWait {
+  some wf: Workflow, st: Step, att: Attempt, wait: Wait, worker: Worker, cmd: WorkflowCommand, shape: CommandShape | {
+    cmd.wc_workflow = wf
+    cmd.wc_step = st
+    enqueueWorkflow[wf, first, first.next]
+    claimWorkflow[wf, worker, first.next, first.next.next]
+    some l: LeaseRow | l.lr_workflow = wf and l.lr_time = first.next.next and l.lr_expiresAt = last
+    scheduleWorkflowCommand[wf, cmd, shape, worker, first.next.next, first.next.next.next]
+    startStep[wf, st, att, worker, first.next.next.next, first.next.next.next.next]
+    recordWait[wf, st, att, wait, worker, first.next.next.next.next, first.next.next.next.next.next]
+    workflowStatus[wf, first.next.next.next.next.next] = Running
+    waitStatus[wait, first.next.next.next.next.next] = WaitPending
+    completeWorkflow[wf, worker, first.next.next.next.next.next, first.next.next.next.next.next.next]
+    workflowStatus[wf, first.next.next.next.next.next.next] = Completed
+    stepStatus[st, first.next.next.next.next.next.next] = StepCanceled
+    attemptStatus[att, first.next.next.next.next.next.next] = AttemptCanceled
+    waitStatus[wait, first.next.next.next.next.next.next] = WaitCanceled
   }
 }
 
@@ -1572,6 +1647,24 @@ pred exampleRunningCancellationMetadataReleasedToCanceling {
     releaseOrStealLease[wf, worker, first.next.next.next, first.next.next.next.next]
     workflowStatus[wf, first.next.next.next.next] = Canceling
     some workflowCancelRequestedAt[wf, first.next.next.next.next]
+  }
+}
+
+pred exampleTerminationCleansWaitingWorkflow {
+  some wf: Workflow, st: Step, att: Attempt, wait: Wait, worker: Worker, cmd: WorkflowCommand, shape: CommandShape | {
+    cmd.wc_workflow = wf
+    cmd.wc_step = st
+    enqueueWorkflow[wf, first, first.next]
+    claimWorkflow[wf, worker, first.next, first.next.next]
+    scheduleWorkflowCommand[wf, cmd, shape, worker, first.next.next, first.next.next.next]
+    startStep[wf, st, att, worker, first.next.next.next, first.next.next.next.next]
+    recordWait[wf, st, att, wait, worker, first.next.next.next.next, first.next.next.next.next.next]
+    workflowStatus[wf, first.next.next.next.next.next] = Waiting
+    terminateWorkflow[wf, first.next.next.next.next.next, first.next.next.next.next.next.next]
+    workflowStatus[wf, first.next.next.next.next.next.next] = Terminated
+    stepStatus[st, first.next.next.next.next.next.next] = StepCanceled
+    attemptStatus[att, first.next.next.next.next.next.next] = AttemptCanceled
+    waitStatus[wait, first.next.next.next.next.next.next] = WaitCanceled
   }
 }
 
@@ -1948,6 +2041,7 @@ pred exampleInboxCommandDeadLettersAndStopsActivation {
 }
 
 run exampleWorkflowCompletes for 8 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 6 Time expect 1
+run exampleCompletionCleansDeferredWait for 9 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 Wait, 1 WorkflowCommand, 1 CommandShape, 1 DurableCommit, 7 Time expect 1
 run exampleLeaseStealAndReplay for 10 but exactly 1 Workflow, 2 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 8 Time expect 1
 run exampleWaitWake for 10 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 Wait, 1 WaitTrigger, 1 WorkflowCommand, 1 CommandShape, 14 CommandHistoryRow, 8 Time expect 1
 run exampleDirectWaitWake for 9 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 Wait, 1 WaitTrigger, 1 WorkflowCommand, 1 CommandShape, 6 Time expect 1
@@ -1961,6 +2055,7 @@ run exampleTerminalCancellationCleansPendingWait for 10 but exactly 1 Workflow, 
 run exampleRunningStepCancellationRecordsHistory for 8 but exactly 1 Workflow, exactly 1 Worker, exactly 1 Step, exactly 1 Attempt, exactly 1 WorkflowCommand, exactly 1 CommandShape, 7 Time expect 1
 run exampleBackoffCancellationClearsDue for 9 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 1
 run exampleRunningCancellationMetadataReleasedToCanceling for 7 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 5 Time expect 1
+run exampleTerminationCleansWaitingWorkflow for 9 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 Wait, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 1
 run exampleExpiredRunningWorkflowReclaimedDirectly for 8 but exactly 1 Workflow, 2 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 6 Time expect 1
 run exampleStepStart for 6 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 5 Time expect 1
 run exampleStepStartSupersedesRunningAttempt for 8 but exactly 1 Workflow, 2 Worker, 1 Step, 2 Attempt, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 1

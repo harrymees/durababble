@@ -182,6 +182,59 @@ end
 
 class Fiber
   def self.scheduler; end
+
+  # Sorbet's stdlib RBI types this `T.nilable(Fiber)`, but on Ruby 3.1+ there is
+  # always a current fiber (the main fiber counts), so the execution-context
+  # accessors below can be read without a nil guard.
+  sig { returns(Fiber) }
+  def self.current; end
+
+  # Fiber-local execution-context slots, added dynamically via
+  # `Fiber.attr_accessor` in lib/durababble/execution_context.rb and
+  # lib/durababble/workflow_determinism.rb. Sorbet cannot see the metaprogrammed
+  # accessors, so they are declared here. Getters carry the precise stored type;
+  # each setter mirrors its matching `with_current` parameter — the three generic
+  # contexts accept `T.nilable(Object)` (their callers pass `Object?`), while the
+  # typed contexts narrow to their concrete stored type.
+  sig { returns(T.nilable(Durababble::WorkflowExecution)) }
+  def durababble_workflow_execution; end
+  sig { params(value: T.nilable(Object)).returns(T.nilable(Object)) }
+  def durababble_workflow_execution=(value); end
+
+  sig { returns(T.nilable(Durababble::StepContext)) }
+  def durababble_step_context; end
+  sig { params(value: T.nilable(Durababble::StepContext)).returns(T.nilable(Durababble::StepContext)) }
+  def durababble_step_context=(value); end
+
+  sig { returns(T.nilable(Object)) }
+  def durababble_object_command_context; end
+  sig { params(value: T.nilable(Object)).returns(T.nilable(Object)) }
+  def durababble_object_command_context=(value); end
+
+  sig { returns(T.nilable(Object)) }
+  def durababble_object_query_context; end
+  sig { params(value: T.nilable(Object)).returns(T.nilable(Object)) }
+  def durababble_object_query_context=(value); end
+
+  sig { returns(T.nilable(Durababble::Cancellable)) }
+  def durababble_stream_writer; end
+  sig { params(value: T.nilable(Durababble::Cancellable)).returns(T.nilable(Durababble::Cancellable)) }
+  def durababble_stream_writer=(value); end
+
+  sig { returns(T.nilable(Durababble::Cancellable)) }
+  def durababble_bidi_channel; end
+  sig { params(value: T.nilable(Durababble::Cancellable)).returns(T.nilable(Durababble::Cancellable)) }
+  def durababble_bidi_channel=(value); end
+
+  sig { returns(T::Boolean) }
+  def durababble_workflow_query_context; end
+  sig { params(value: T::Boolean).returns(T::Boolean) }
+  def durababble_workflow_query_context=(value); end
+
+  sig { returns(T.nilable(Integer)) }
+  def durababble_determinism_allow_depth; end
+  sig { params(value: Integer).returns(Integer) }
+  def durababble_determinism_allow_depth=(value); end
 end
 
 module ActiveSupport
