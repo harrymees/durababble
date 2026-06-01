@@ -142,7 +142,11 @@ class DurababbleStoreTest < DurababbleTestCase
     refute(Durababble.const_defined?(const_name, false))
     store.close
   ensure
-    owner&.connection_pool&.disconnect! rescue nil
+    begin
+      owner&.connection_pool&.disconnect!
+    rescue StandardError
+      # Pool already deregistered by close — harmless.
+    end
     Durababble.send(:remove_const, const_name) if const_name && Durababble.const_defined?(const_name, false)
   end
 
