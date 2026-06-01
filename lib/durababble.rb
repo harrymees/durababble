@@ -393,6 +393,17 @@ module Durababble
       writer ? writer.cancelled? : false
     end
 
+    # True when the caller of the bidirectional RPC currently being served has
+    # gone away (half-closed and drained, or the underlying gRPC stream was
+    # cancelled), or when the object lease backing the conversation was lost. An
+    # `expose_bidi` method servicing a long conversation can poll this between
+    # turns. Outside a bidi handler it is always false.
+    #: () -> bool
+    def bidi_cancelled?
+      channel = BidiExecutionContext.current
+      channel ? channel.cancelled? : false
+    end
+
     # Process-global `ObjectStreamHost` registered by the running worker
     # runtime, used by `DurableObjectRef#open_object_stream` to self-route a
     # first-opener via loopback RPC when no live lease yet exists. Cleared on
@@ -477,3 +488,4 @@ require_relative "durababble/result_stream"
 require_relative "durababble/rpc_transport"
 require_relative "durababble/object_stream_host"
 require_relative "durababble/stream_dispatcher"
+require_relative "durababble/bidi_dispatcher"

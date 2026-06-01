@@ -82,12 +82,14 @@ module Durababble
 
       #: () { -> untyped } -> untyped
       def allow_host_operations(&block)
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         previous = fiber.durababble_determinism_allow_depth.to_i
         fiber.durababble_determinism_allow_depth = previous + 1
-        block.call
-      ensure
-        fiber.durababble_determinism_allow_depth = previous
+        begin
+          block.call
+        ensure
+          fiber.durababble_determinism_allow_depth = previous
+        end
       end
 
       private
@@ -124,7 +126,7 @@ module Durababble
 
       #: () -> bool
       def allowed_host_operation?
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         fiber.durababble_determinism_allow_depth.to_i.positive?
       end
 

@@ -204,6 +204,41 @@ module Durababble
         def error? = @kind == :error
       end
 
+      # One message in a bidirectional RPC. Unlike `StreamFrame`, frames flow in
+      # both directions and the very first client->server frame is an `:open`
+      # carrying the `TransientRequest` (target + method + dumped args); every
+      # later frame is a `:value` (either direction) or a terminal server->client
+      # `:error`. The gRPC transport supplies the duplex framing.
+      class BidiFrame
+        include WireMessage
+
+        #: Symbol
+        attr_reader :kind
+        #: TransientRequest?
+        attr_reader :request
+        #: Object?
+        attr_reader :value
+        #: RemoteError?
+        attr_reader :error
+
+        #: (?kind: Symbol, ?request: TransientRequest?, ?value: Object?, ?error: RemoteError?) -> void
+        def initialize(kind: :value, request: nil, value: nil, error: nil)
+          @kind = kind
+          @request = request
+          @value = value
+          @error = error
+        end
+
+        #: () -> bool
+        def open? = @kind == :open
+
+        #: () -> bool
+        def value? = @kind == :value
+
+        #: () -> bool
+        def error? = @kind == :error
+      end
+
       # Discriminated response mirroring the former protobuf `oneof result`.
       # Exactly one of `ok`/`err`/`not_running`/`moved` is populated; `#result`
       # reports which, matching the protobuf oneof accessor.

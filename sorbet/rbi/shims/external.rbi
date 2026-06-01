@@ -182,6 +182,58 @@ end
 
 class Fiber
   def self.scheduler; end
+
+  # Sorbet's stdlib RBI types this `T.nilable(Fiber)`, but on Ruby 3.1+ there is
+  # always a current fiber (the main fiber counts), so the execution-context
+  # accessors below can be read without a nil guard.
+  sig { returns(Fiber) }
+  def self.current; end
+
+  # Fiber-local execution-context slots, added dynamically via
+  # `Fiber.attr_accessor` in lib/durababble/execution_context.rb and
+  # lib/durababble/workflow_determinism.rb. Sorbet cannot see the metaprogrammed
+  # accessors, so they are declared here. Getters carry the precise stored type;
+  # setters stay untyped so `with_current(Object?)` callers (and `with_current(nil)`)
+  # do not trip a narrowing cascade.
+  sig { returns(T.nilable(Durababble::WorkflowExecution)) }
+  def durababble_workflow_execution; end
+  sig { params(value: T.untyped).returns(T.untyped) }
+  def durababble_workflow_execution=(value); end
+
+  sig { returns(T.nilable(Durababble::StepContext)) }
+  def durababble_step_context; end
+  sig { params(value: T.untyped).returns(T.untyped) }
+  def durababble_step_context=(value); end
+
+  sig { returns(T.untyped) }
+  def durababble_object_command_context; end
+  sig { params(value: T.untyped).returns(T.untyped) }
+  def durababble_object_command_context=(value); end
+
+  sig { returns(T.untyped) }
+  def durababble_object_query_context; end
+  sig { params(value: T.untyped).returns(T.untyped) }
+  def durababble_object_query_context=(value); end
+
+  sig { returns(T.nilable(Durababble::Cancellable)) }
+  def durababble_stream_writer; end
+  sig { params(value: T.untyped).returns(T.untyped) }
+  def durababble_stream_writer=(value); end
+
+  sig { returns(T.nilable(Durababble::Cancellable)) }
+  def durababble_bidi_channel; end
+  sig { params(value: T.untyped).returns(T.untyped) }
+  def durababble_bidi_channel=(value); end
+
+  sig { returns(T.untyped) }
+  def durababble_workflow_query_context; end
+  sig { params(value: T.untyped).returns(T.untyped) }
+  def durababble_workflow_query_context=(value); end
+
+  sig { returns(T.nilable(Integer)) }
+  def durababble_determinism_allow_depth; end
+  sig { params(value: T.untyped).returns(T.untyped) }
+  def durababble_determinism_allow_depth=(value); end
 end
 
 module ActiveSupport

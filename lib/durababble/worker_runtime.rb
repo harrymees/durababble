@@ -95,6 +95,7 @@ module Durababble
       @rpc_server = nil
       @rpc_address = nil
       @stream_dispatcher = nil
+      @bidi_dispatcher = nil
       @object_stream_host = nil
       @workflow_query_registry = WorkflowQueryRegistry.new
       @workflow_rpc_handlers = workflow_rpc_handlers
@@ -224,6 +225,7 @@ module Durababble
         identity_id: @worker_identity_id,
         deliver_message: method(:enqueue_delivery),
         stream_handler: method(:handle_stream),
+        bidi_handler: method(:handle_bidi),
         evict_lease: method(:handle_evict_lease),
       )
       @rpc_server = parent ? server.start_async(parent:) : server.start
@@ -251,6 +253,17 @@ module Durababble
       # the workflow/object registries up front, so reusing it avoids re-running
       # `normalize_registry` per stream open.
       @stream_dispatcher = StreamDispatcher.new(
+        store: @store,
+        workflows: @workflows,
+        objects: @objects,
+        node_id:,
+        object_stream_host: @object_stream_host,
+        lease_seconds:,
+      )
+      # Object-only duplex lane. Shares the residency host with the stream
+      # dispatcher so a bidi conversation observes the same warm resident
+      # instance under the same exclusive lease.
+      @bidi_dispatcher = BidiDispatcher.new(
         store: @store,
         workflows: @workflows,
         objects: @objects,
@@ -287,6 +300,13 @@ module Durababble
       @stream_dispatcher&.call(request:, args:, writer:)
     end
 
+    # Routes a `call_bidi` RPC to the memoized `BidiDispatcher` built in
+    # `start_rpc_server`. Mirrors `handle_stream` for the duplex lane.
+    #: (request: untyped, args: untyped, channel: untyped) -> void
+    def handle_bidi(request:, args:, channel:)
+      @bidi_dispatcher&.call(request:, args:, channel:)
+    end
+
     #: () -> untyped
     def stop_rpc_server
       server = @rpc_server
@@ -309,6 +329,7 @@ module Durababble
       @rpc_server = nil
       @rpc_address = nil
       @stream_dispatcher = nil
+      @bidi_dispatcher = nil
       @object_stream_host = nil
       server.stop
     end

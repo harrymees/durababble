@@ -9,12 +9,15 @@ module Durababble
     attr_reader :exposed_commands
     #: Hash[Symbol, bool]
     attr_reader :exposed_streams
+    #: Hash[Symbol, bool]
+    attr_reader :exposed_bidis
 
     #: (Class) -> void
     def initialize_durable_method_dsl(subclass)
       subclass.instance_variable_set(:@exposed_queries, {})
       subclass.instance_variable_set(:@exposed_commands, {})
       subclass.instance_variable_set(:@exposed_streams, {})
+      subclass.instance_variable_set(:@exposed_bidis, {})
     end
 
     #: (Symbol) -> Object?
@@ -46,6 +49,13 @@ module Durababble
       set_pending_durable_macro(:expose_stream)
     end
 
+    #: (?Symbol?) -> Symbol?
+    def expose_bidi(method_name = nil)
+      return register_exposed_bidi(method_name) if method_name
+
+      set_pending_durable_macro(:expose_bidi)
+    end
+
     private
 
     #: (Symbol) -> Symbol
@@ -64,6 +74,12 @@ module Durababble
     #: (Symbol) -> Symbol
     def register_exposed_stream(method_name)
       @exposed_streams[method_name.to_sym] = true
+      method_name
+    end
+
+    #: (Symbol) -> Symbol
+    def register_exposed_bidi(method_name)
+      @exposed_bidis[method_name.to_sym] = true
       method_name
     end
 
@@ -101,6 +117,8 @@ module Durababble
         register_exposed_command(method_name, retry_policy: options.fetch(:retry_policy, options[:retry]))
       when :expose_stream
         register_exposed_stream(method_name)
+      when :expose_bidi
+        register_exposed_bidi(method_name)
       end
     end
 

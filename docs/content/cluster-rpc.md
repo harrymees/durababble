@@ -60,6 +60,8 @@ Both kinds of call land on the same owning worker, but they make opposite trade-
 
 The rule of thumb: reach for a simple RPC when the answer is "whatever is true right now" and a dropped call is harmless — a status check, a live counter, a cursor read. Reach for a command RPC when the call has to land and has to change durable state — `credit`, `append`, `note`, `close`. Simple RPCs keep the cheap, high-volume traffic off the database; command RPCs pay the write cost precisely because the message must survive. The [retry semantics](#retry-semantics) below cover exactly which failures each path will and won't retry.
 
+Durable objects can also hold a **live bidirectional channel** (`expose_bidi`), a third mesh-borne shape. Like a simple RPC it rides the gRPC mesh straight to the lease holder and is ephemeral — it does not touch the inbox — but instead of one request and one reply it keeps a long-lived duplex connection open so both sides can `emit` and `receive` for the life of the conversation. Because it is pinned to the lease holder, losing the lease tears it down with `StaleLease`. See [Live Bidirectional Channels](durable-objects.md#live-bidirectional-channels) for the object-side API.
+
 ## Why Not Run Everything Through The Database
 
 Temporal-shaped durable execution platforms tend to route all cross-node traffic through their own control plane, which in turn writes to a backing store. That model is uniform and tidy, but it has costs that show up at scale:

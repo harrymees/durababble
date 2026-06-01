@@ -5,9 +5,9 @@ weight: 35
 
 # Object Patterns
 
-Reference patterns for common durable object shapes. Each example is executable against Durababble's local public API; hidden setup starts a worker or delivers wake messages where the visible snippet would normally be driven by application infrastructure.
+Reference patterns for common durable object shapes. Each request/response example is executable against Durababble's local public API and runs under the docs test harness; hidden setup starts a worker or delivers wake messages where the visible snippet would normally be driven by application infrastructure. The [Live Bidirectional Channel](#live-bidirectional-channel) pattern at the end is the exception — a duplex conversation needs a running reactor and a `WorkerRuntime` to hold the lease, so it is shown as code you run inside `Async { }` rather than a harness snippet.
 
-Durable objects work best when the id is a natural ownership boundary: one account, cart, chat room, tenant, document, stream, cache key, or rate-limit bucket. The examples here are adapted from common actor and Cloudflare Durable Objects patterns, including counters, RPC/session state, alarms, WebSocket-style rooms, KV coordination, and streams; the local Durababble version uses object commands, queries, and wake messages instead of Cloudflare-specific worker APIs.
+Durable objects work best when the id is a natural ownership boundary: one account, cart, chat room, tenant, document, stream, cache key, or rate-limit bucket. The examples here are adapted from common actor and Cloudflare Durable Objects patterns, including counters, RPC/session state, alarms, WebSocket-style rooms, KV coordination, streams, and live bidirectional channels; the local Durababble version uses object commands, queries, wake messages, and `expose_bidi` instead of Cloudflare-specific worker APIs.
 
 ## Counter
 
@@ -537,3 +537,65 @@ CollaborativeDocument.at("proposal").snapshot
 ```
 
 <!-- DOCS:object-pattern-document:end -->
+
+## Live Bidirectional Channel
+
+When an interaction is a back-and-forth conversation rather than a one-shot request, expose it with `expose_bidi`. The handler receives a live channel as its first positional argument and interleaves `channel.receive` (block until the peer sends; `nil` at clean EOF) and `channel.emit` (push one value back). It runs in a query context, so it reads durable state through `current_state` but keeps per-conversation bookkeeping in locals; durable mutations belong in a separate `expose_command`.
+
+This shape fits an agent approval gate: the object walks the caller through proposed actions one at a time, auto-approving anything its durable policy already whitelists and otherwise blocking until the caller decides. Because a bidi conversation is pinned to the node holding the object's lease and `receive` parks a fiber, both the host and the caller run inside an `Async` reactor — unlike the request/response patterns above, this one is not a `run_until_idle` snippet.
+
+```ruby
+class ApprovalGate < Durababble::DurableObject
+  object_type "pattern_approval_gate"
+
+  def initialize_state
+    { "policy" => {} }
+  end
+
+  expose_command def set_policy(policy)
+    update_state(current_state.merge("policy" => policy))
+  end
+
+  expose_bidi def review(channel, actions:)
+    policy = current_state.fetch("policy")
+    approved = []
+    actions.each do |action|
+      if policy[action] == "allow"
+        approved << action # the durable policy already cleared it
+      else
+        channel.emit({ "decide" => action })  # ask the caller and park
+        approved << action unless channel.receive == "reject"
+      end
+    end
+    channel.emit({ "approved" => approved })   # final frame, then half-close on return
+  end
+end
+
+runtime = Durababble::WorkerRuntime.new(
+  workflows: [],
+  objects: [ApprovalGate],
+  database_url:,
+  schema:,
+  worker_pool: "agents",
+)
+
+Async do
+  runtime.start
+  gate = ApprovalGate.at("run-1", store:, worker_pool: "agents")
+  gate.set_policy({ "read_file" => "allow" })
+
+  approved = gate.review(actions: ["read_file", "delete_file", "send_email"]) do |channel|
+    channel.each do |event|
+      break event.fetch("approved") if event.key?("approved")
+
+      # event is { "decide" => action }: reject destructive actions, allow the rest
+      channel.emit(event.fetch("decide").start_with?("delete") ? "reject" : "allow")
+    end
+  end
+  # approved => ["read_file", "send_email"]
+ensure
+  runtime.shutdown
+end
+```
+
+The whole protocol is local data plus two channel verbs: the object reads its policy from durable state but scores each action against the live caller, and the caller's block consumes the stream with `channel.each`, emitting one verdict per `decide` frame and breaking out with the final tally. That returned array is computed on the caller and never crosses the wire — only the per-action frames do.
