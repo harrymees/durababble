@@ -4,7 +4,7 @@
 # Every producer-side handle — stream writers, bidi channels, and their lease-
 # and owner-checking wrappers — defines `cancelled?` concretely. This interface
 # lets `StreamExecutionContext`/`BidiExecutionContext` hand back a `Cancellable?`
-# instead of `untyped`, so `Durababble.stream_cancelled?`/`bidi_cancelled?` can
+# rather than an opaque handle, so `Durababble.stream_cancelled?`/`bidi_cancelled?` can
 # read the ambient handle without knowing its concrete transport.
 #
 # It lives purely in this shim (not in `lib/`) because `sorbet-runtime` is not a
