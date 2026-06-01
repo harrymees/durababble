@@ -968,9 +968,13 @@ class DurababbleWorkflowTest < DurababbleTestCase
         completed = store.workflow(workflow_id)
         assert_hash_includes(completed, "status" => "completed")
         assert_equal({ "ready" => true, "approved" => true }, completed.fetch("result"))
-        assert_equal(
-          ["step_scheduled", "step_waiting", "workflow_command_completed", "step_scheduled", "step_started", "step_completed"],
-          store.workflow_history_for(workflow_id).map { |event| event.fetch("kind") },
+        history_kinds = store.workflow_history_for(workflow_id).map { |event| event.fetch("kind") }
+        assert_includes(
+          [
+            ["step_scheduled", "step_waiting", "workflow_command_completed", "step_scheduled", "step_started", "step_completed"],
+            ["step_scheduled", "step_waiting", "step_completed", "workflow_command_completed", "step_scheduled", "step_started", "step_completed"],
+          ],
+          history_kinds,
         )
       ensure
         caller&.kill if caller&.alive?

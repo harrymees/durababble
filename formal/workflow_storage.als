@@ -265,6 +265,15 @@ pred workflowInboxLeaseHeld[cmd: InboxCommand, worker: Worker, t: Time] {
   or liveWorkflowLease[cmd.command_target.target_workflow, worker, t]
 }
 
+pred inboxTargetAcceptsCommand[target: InboxTarget, t: Time] {
+  target.target_kind = ObjectInbox
+  or (
+    target.target_kind = WorkflowInbox
+    and some workflowStatus[target.target_workflow, t]
+    and not terminalWorkflow[target.target_workflow, t]
+  )
+}
+
 pred workflowSame[w: Workflow, t: Time, tnext: Time] {
   workflowStatus[w, tnext] = workflowStatus[w, t]
   workflowNextRun[w, tnext] = workflowNextRun[w, t]
@@ -1046,7 +1055,11 @@ pred ackOutbox[o: OutboxMessage, worker: Worker, t: Time, tnext: Time] {
 pred enqueueInboxCommand[cmd: InboxCommand, t: Time, tnext: Time] {
   -- [DURABABBLE-OBJ-1] Inbox commands for workflow and object targets serialize by target identity.
   no commandStatus[cmd, t]
-  cmd.command_target.target_kind = WorkflowInbox implies not terminalWorkflow[cmd.command_target.target_workflow, t]
+  -- [DURABABBLE-WF-1] Workflow inbox rows can only be created for an
+  -- existing, non-terminal workflow row. A missing workflow is not terminal,
+  -- so checking only terminalWorkflow would let the model buffer messages for
+  -- targets the real store rejects before writing an inbox row.
+  inboxTargetAcceptsCommand[cmd.command_target, t]
   commandStatus[cmd, tnext] = CommandPending
   activationStatus[cmd.command_target, t] = ActivationRunning implies targetActivationSame[cmd.command_target, t, tnext]
   activationStatus[cmd.command_target, t] != ActivationRunning implies {
@@ -1381,6 +1394,12 @@ assert durableInboxCommandSerializationHolds {
 assert inboxClaimsRequireExistingRows {
   all cmd: InboxCommand, worker: Worker, t: Time - last |
     no commandStatus[cmd, t] implies not claimInboxCommand[cmd, worker, t, t.next]
+}
+
+assert workflowInboxCommandsRequireExistingWorkflowRows {
+  all cmd: InboxCommand, t: Time |
+    cmd.command_target.target_kind = WorkflowInbox and some commandStatus[cmd, t] implies
+      some workflowStatus[cmd.command_target.target_workflow, t]
 }
 
 /**
@@ -2097,4 +2116,5 @@ check staleFenceTokensCannotFinish for 4 but 2 Workflow, 2 Worker, 2 FenceToken,
 check outboxAckLeaseBehaviorIsSafe for 4 but 2 Workflow, 2 Worker, 3 OutboxMessage, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 0
 check durableInboxCommandSerializationHolds for 4 but 2 InboxTarget, 4 InboxCommand, 3 Worker, 1 WorkflowCommand, 1 CommandShape, 6 Time expect 0
 check inboxClaimsRequireExistingRows for 4 but 2 InboxTarget, 4 InboxCommand, 3 Worker, 1 WorkflowCommand, 1 CommandShape, 6 Time expect 0
+check workflowInboxCommandsRequireExistingWorkflowRows for 4 but 2 Workflow, 2 InboxTarget, 4 InboxCommand, 3 Worker, 1 WorkflowCommand, 1 CommandShape, 6 Time expect 0
 check workflowInboxCommandCommitsNeedWorkflowLease for 4 but 2 Workflow, 2 InboxTarget, 4 InboxCommand, 3 Worker, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 0
