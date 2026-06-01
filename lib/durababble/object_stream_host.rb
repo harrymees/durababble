@@ -49,7 +49,12 @@ module Durababble
     #   lost         - true once renewal failed / the lease was evicted
     #   instance     - the resident user instance (nil until first materialized)
     #   last_used_at  - monotonic stamp set when refcount drops to 0 (idle clock)
-    Entry = Struct.new(:refcount, :lost, :instance, :last_used_at, keyword_init: true)
+    #   owner_type/owner_id - when this key is a colocated child of a root object,
+    #     the flattened ROOT owner. The renewal loop cascades a renew onto that
+    #     owner lease so a long-running colocated child never lets the owner lapse
+    #     and get stolen by a peer (which would split root and leaf cross-node).
+    #     nil for non-colocated keys (zero extra work).
+    Entry = Struct.new(:refcount, :lost, :instance, :last_used_at, :owner_type, :owner_id, keyword_init: true)
 
     #: (store: untyped, worker_id: String, node_id: String, ?worker_pool: String, ?lease_seconds: Integer, ?renew_interval: Float?, ?objects: untyped, ?idle_ttl: Numeric?) -> void
     def initialize(store:, worker_id:, node_id:, worker_pool: "default", lease_seconds: DEFAULT_LEASE_SECONDS, renew_interval: nil, objects: nil, idle_ttl: nil)
@@ -226,7 +231,11 @@ module Durababble
               raise WorkflowRpc::StaleLease, "object lease for #{key.join("/")} held by #{holder&.dig("worker_id") || "(none)"}"
             end
 
-            return publish_claimed_entry(key)
+            return publish_claimed_entry(
+              key,
+              owner_type: holder["colocated_owner_object_type"],
+              owner_id: holder["colocated_owner_object_id"],
+            )
           ensure
             @mutex.synchronize { @claims_in_progress.delete(key) }
           end
@@ -236,14 +245,14 @@ module Durababble
       end
     end
 
-    #: ([String, String]) -> Entry
-    def publish_claimed_entry(key)
+    #: ([String, String], ?owner_type: String?, ?owner_id: String?) -> Entry
+    def publish_claimed_entry(key, owner_type: nil, owner_id: nil)
       @mutex.synchronize do
         entry = @entries[key]
         if entry
           entry.refcount += 1
         else
-          entry = Entry.new(refcount: 1, lost: false, instance: nil, last_used_at: nil)
+          entry = Entry.new(refcount: 1, lost: false, instance: nil, last_used_at: nil, owner_type:, owner_id:)
           @entries[key] = entry
           ensure_renewal_task_locked
         end
@@ -394,6 +403,18 @@ module Durababble
     # (via `ObjectStreamLeaseWriter`) and exit. An idle key (refcount 0, last
     # used longer ago than `@idle_ttl`) is torn down with `on_destroy` and its
     # lease released so ownership can rebalance.
+    #
+    # Owner cascade: after renewing each held key's own lease, renew the lease of
+    # every distinct colocated ROOT owner referenced by a live child entry. This
+    # closes the cross-node split window for colocated child OBJECTS: a child
+    # object carries no owner heartbeat of its own, and the owner's own residency
+    # entry can idle-evict (and stop being renewed by the per-key pass above)
+    # while a long-running child is still live here. Without the cascade the
+    # owner lease would lapse on TTL and a peer could steal the root while the
+    # leaf stays put — splitting them across nodes. We dedup per owner, skip
+    # owners already renewed as live residents this pass, and flag the child
+    # `lost` if its owner can no longer be held (the child must not outlive its
+    # owner's lease here).
     #: () -> void
     def renewal_loop
       until @mutex.synchronize { @stopping }
@@ -416,11 +437,46 @@ module Durababble
             )
             entry.lost = true unless renewed
           end
+
+          renew_owner_leases(store, snapshot)
         end
       end
     rescue StandardError => err
       logger = Durababble.logger #: as untyped
       logger&.error("ObjectStreamHost: renewal loop crashed: #{err.class}: #{err.message}")
+    end
+
+    # Cascade renew onto the flattened root owner of every live colocated child
+    # entry. Deduped per distinct owner. An owner that is itself a live resident
+    # in this pass was already renewed by the per-key loop, so we treat it as
+    # renewed without a second write. A child whose owner can no longer be held
+    # is flagged `lost` so it surfaces as `StaleLease` rather than continuing to
+    # run split from its owner.
+    #: (untyped, Hash[[String, String], Entry]) -> void
+    def renew_owner_leases(store, snapshot)
+      owner_renewed = {} #: Hash[[String, String], bool]
+      snapshot.each_value do |entry|
+        next if entry.lost || entry.owner_type.nil? || entry.owner_id.nil?
+
+        owner_type = entry.owner_type #: as String
+        owner_id = entry.owner_id #: as String
+        owner_key = [owner_type, owner_id] #: [String, String]
+        renewed = owner_renewed.fetch(owner_key) do
+          resident = snapshot[owner_key]
+          owner_renewed[owner_key] =
+            if resident && !resident.lost
+              true
+            else
+              !!store.renew_object_lease(
+                object_type: owner_type,
+                object_id: owner_id,
+                worker_id: @worker_id,
+                lease_seconds: @lease_seconds,
+              )
+            end
+        end
+        entry.lost = true unless renewed
+      end
     end
 
     # Detaches every idle entry (refcount 0, stamped, idle longer than

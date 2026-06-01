@@ -12,13 +12,20 @@ class DurababbleObjectStreamHostTest < DurababbleTestCase
   class FakeLeaseStore
     attr_reader :claims, :renews, :releases
 
-    def initialize(holder: "host-worker", renew_returns: true, object_state: Durababble::Store::NO_OBJECT_STATE)
+    # owners: maps [object_type, object_id] => [owner_type, owner_id] so claim
+    #   reports a colocated child's flattened root owner (mirrors the store's
+    #   `colocated_owner_object_*` columns). Absent keys claim as non-colocated.
+    # renew_failures: keys whose `renew_object_lease` returns false regardless of
+    #   `renew_returns`, so tests can fail a specific owner/child renew.
+    def initialize(holder: "host-worker", renew_returns: true, object_state: Durababble::Store::NO_OBJECT_STATE, owners: {}, renew_failures: [])
       @claims = []
       @renews = []
       @releases = []
       @holder = holder
       @renew_returns = renew_returns
       @object_state = object_state
+      @owners = owners
+      @renew_failures = renew_failures.to_a
       @mutex = Mutex.new
     end
 
@@ -30,11 +37,21 @@ class DurababbleObjectStreamHostTest < DurababbleTestCase
 
     def claim_object_lease(worker_pool:, object_type:, object_id:, worker_id:, lease_seconds: 60)
       @mutex.synchronize { @claims << { worker_pool:, object_type:, object_id:, worker_id:, lease_seconds: } }
-      { "worker_id" => @holder, "worker_pool" => worker_pool, "object_type" => object_type, "object_id" => object_id }
+      owner_type, owner_id = @owners[[object_type, object_id]]
+      {
+        "worker_id" => @holder,
+        "worker_pool" => worker_pool,
+        "object_type" => object_type,
+        "object_id" => object_id,
+        "colocated_owner_object_type" => owner_type,
+        "colocated_owner_object_id" => owner_id,
+      }
     end
 
     def renew_object_lease(object_type:, object_id:, worker_id:, lease_seconds: 60)
       @mutex.synchronize { @renews << { object_type:, object_id:, worker_id:, lease_seconds: } }
+      return false if @renew_failures.include?([object_type, object_id])
+
       next_value = @mutex.synchronize { @renew_returns.respond_to?(:shift) ? @renew_returns.shift : @renew_returns }
       next_value.nil? ? true : next_value
     end
@@ -574,6 +591,137 @@ class DurababbleObjectStreamHostTest < DurababbleTestCase
       proceed.enqueue(:done)
       holder.wait
     end.wait
+  ensure
+    host&.stop!
+  end
+
+  # --- Colocated owner-lease cascade -----------------------------------------
+  # A colocated child OBJECT carries no heartbeat of its own and its root owner
+  # can idle-evict out of `@entries` while the child is still live here. Without
+  # the renewal cascade the owner lease lapses on TTL and a peer steals the root,
+  # splitting root and leaf across nodes — the one thing colocation must prevent.
+  # The cascade renews each live child's flattened root owner every tick.
+
+  test "renewal cascades a renew onto a colocated child object's root owner" do
+    # "leaf" is colocated to root ("counter","root"). The owner is NEVER claimed
+    # as its own entry, so the ONLY thing that can renew its lease is the cascade.
+    store = FakeLeaseStore.new(holder: "host-worker", owners: { ["counter", "leaf"] => ["counter", "root"] })
+    host = build_host(store:, renew_interval: 0.02)
+
+    Async do |task|
+      host.start_async(parent: task)
+      captured = Async::Queue.new
+      proceed = Async::Queue.new
+
+      holder = task.async do
+        host.with_lease(worker_pool: "default", object_type: "counter", object_id: "leaf") do |entry|
+          captured.enqueue(entry)
+          proceed.dequeue
+        end
+      end
+      captured.dequeue
+      task.with_timeout(2) do
+        sleep(0.01) until store.renews.any? { |renew| renew[:object_id] == "root" }
+      end
+      proceed.enqueue(:done)
+      holder.wait
+    end.wait
+
+    refute_empty(store.renews.select { |renew| renew[:object_id] == "root" }, "the root owner lease was never renewed via the cascade")
+    refute_empty(store.renews.select { |renew| renew[:object_id] == "leaf" }, "the child lease was renewed by the per-key pass")
+  ensure
+    host&.stop!
+  end
+
+  test "a colocated child object is flagged lost when its root owner lease cannot be renewed" do
+    # The child's own renew succeeds; only the owner renew fails. So the only way
+    # the child can be flagged lost is the cascade's owner-renew-failure path —
+    # the child must not keep running once its owner can no longer be held here.
+    store = FakeLeaseStore.new(
+      holder: "host-worker",
+      owners: { ["counter", "leaf"] => ["counter", "root"] },
+      renew_failures: [["counter", "root"]],
+    )
+    host = build_host(store:, renew_interval: 0.02)
+    result = nil
+
+    Async do |task|
+      host.start_async(parent: task)
+      captured = Async::Queue.new
+      error = Async::Queue.new
+
+      task.async do
+        host.with_lease(worker_pool: "default", object_type: "counter", object_id: "leaf") do |entry|
+          captured.enqueue(entry)
+          slept = 0.0
+          until entry.lost || slept > 5.0
+            sleep(0.01)
+            slept += 0.01
+          end
+          error.enqueue(entry.lost)
+        end
+      rescue StandardError => err
+        error.enqueue(err)
+      end
+
+      captured.dequeue
+      result = task.with_timeout(5) { error.dequeue }
+    end.wait
+
+    assert_equal(true, result, "owner-renew failure did not flag the colocated child lost")
+  ensure
+    host&.stop!
+  end
+
+  test "renew_owner_leases dedups owners, skips live residents, and flags children on owner failure" do
+    # White-box drive of the cascade with a hand-built snapshot so every branch is
+    # deterministic: two children share one (non-resident) owner, one child's owner
+    # is a live resident, one child's owner cannot renew, one entry has no owner.
+    store = FakeLeaseStore.new(holder: "host-worker", renew_failures: [["counter", "down"]])
+    host = build_host(store:)
+    entry = Durababble::ObjectStreamHost::Entry
+
+    shared_a = entry.new(refcount: 1, lost: false, instance: nil, last_used_at: nil, owner_type: "counter", owner_id: "root")
+    shared_b = entry.new(refcount: 1, lost: false, instance: nil, last_used_at: nil, owner_type: "counter", owner_id: "root")
+    live_owner = entry.new(refcount: 1, lost: false, instance: nil, last_used_at: nil, owner_type: nil, owner_id: nil)
+    child_of_live = entry.new(refcount: 1, lost: false, instance: nil, last_used_at: nil, owner_type: "counter", owner_id: "live")
+    child_of_down = entry.new(refcount: 1, lost: false, instance: nil, last_used_at: nil, owner_type: "counter", owner_id: "down")
+    solo = entry.new(refcount: 1, lost: false, instance: nil, last_used_at: nil, owner_type: nil, owner_id: nil)
+
+    snapshot = {
+      ["counter", "leaf-a"] => shared_a,
+      ["counter", "leaf-b"] => shared_b,
+      ["counter", "live"] => live_owner,
+      ["counter", "live-child"] => child_of_live,
+      ["counter", "leaf-down"] => child_of_down,
+      ["counter", "solo"] => solo,
+    }
+
+    host.send(:renew_owner_leases, store, snapshot)
+
+    renewed_ids = store.renews.map { |renew| renew[:object_id] }
+    assert_equal(1, renewed_ids.count("root"), "a shared owner must be renewed exactly once per pass (dedup)")
+    assert_equal(0, renewed_ids.count("live"), "an owner that is itself a live resident must not be double-renewed")
+    assert(child_of_down.lost, "a child whose owner cannot be renewed must be flagged lost")
+    refute(shared_a.lost, "children of a healthy owner stay live")
+    refute(shared_b.lost, "children of a healthy owner stay live")
+    refute(child_of_live.lost, "children of a live resident owner stay live")
+    refute(solo.lost, "a non-colocated entry is untouched by the cascade")
+  ensure
+    host&.stop!
+  end
+
+  test "renew_owner_leases skips entries already flagged lost" do
+    # A child already lost (e.g. its own renew failed this pass) must not drive an
+    # owner renew — covers the `next if entry.lost` guard in the cascade.
+    store = FakeLeaseStore.new(holder: "host-worker")
+    host = build_host(store:)
+    entry = Durababble::ObjectStreamHost::Entry
+    lost_child = entry.new(refcount: 1, lost: true, instance: nil, last_used_at: nil, owner_type: "counter", owner_id: "root")
+
+    host.send(:renew_owner_leases, store, { ["counter", "leaf"] => lost_child })
+
+    assert_empty(store.renews, "a lost child must not cascade an owner renew")
   ensure
     host&.stop!
   end
