@@ -312,6 +312,52 @@ class DurababbleWorkerLifecycleTest < DurababbleTestCase
     runtime&.shutdown(timeout: 1)
   end
 
+  test "start_async requires an active Async task" do
+    runtime = Durababble::Worker.new(
+      store: RuntimeBranchStore.new,
+      workflows: {},
+      worker_pool: "default",
+      migrate: false,
+    )
+
+    assert_raises_matching(Durababble::ConfigurationError, /requires an active Async task/) do
+      runtime.start_async(parent: nil)
+    end
+    assert_equal(false, runtime.running?)
+  end
+
+  test "start_async returns the running task when started more than once" do
+    runtime = Durababble::Worker.new(
+      store: AsyncLifecycleStore.new,
+      workflows: {},
+      worker_pool: "default",
+      poll_interval: 0.01,
+      migrate: false,
+    )
+
+    Async do |task|
+      first = runtime.start_async(parent: task)
+      second = runtime.start_async(parent: task)
+      assert_same(first, second)
+      assert_equal(:stopped, runtime.shutdown(timeout: 1))
+      first.wait
+    end
+  ensure
+    runtime&.shutdown(timeout: 1)
+  end
+
+  test "deliver_target ignores foreign pools and unregistered targets" do
+    runtime = Durababble::Worker.new(
+      store: RuntimeBranchStore.new,
+      workflows: {},
+      worker_pool: "default",
+      migrate: false,
+    )
+
+    assert_equal(:idle, runtime.deliver_target(worker_pool: "other-pool", target_kind: "object", target_type: "whatever", target_id: "a"))
+    assert_equal(:idle, runtime.deliver_target(target_kind: "mystery", target_type: "whatever", target_id: "b"))
+  end
+
   test "records lease conflicts from the polling loop without releasing leases" do
     store = RuntimeBranchStore.new(tick_results: [Durababble::LeaseConflict.new("moved")])
     runtime = Durababble::Worker.new(
