@@ -680,7 +680,7 @@ module Durababble
       current = lease
       begin
         attempts += 1
-        captured = nil #: untyped
+        captured = nil #: Rpc::BidiChannel?
         capture = lambda do |channel|
           captured = channel
           caller_block.call(channel)
@@ -708,7 +708,8 @@ module Durababble
     def invoke_remote_bidi(method_name, args:, kwargs:, lease:, block:)
       worker_id = lease.fetch("worker_id").to_s
       worker_pool = lease_worker_pool(lease)
-      client = @store.rpc_client_factory.call(WorkerIdentity.address_for(worker_id)) #: as untyped
+      rpc_client_factory = @store.rpc_client_factory #: as untyped
+      client = rpc_client_factory.call(WorkerIdentity.address_for(worker_id))
       client.call_bidi(
         worker_pool:,
         class_name: @object_class.object_type,

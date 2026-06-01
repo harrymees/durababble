@@ -5,9 +5,9 @@ require "async"
 require "timeout"
 require_relative "../test_helper"
 
-# Level 5 of the `expose_bidi` test manifest: consumer-entrypoint coverage off a
-# `DurableObjectRef`, exercising the remote-lease, scheduler-pull, and bounded
-# re-resolve routes end-to-end. The remote paths run a real `Rpc::Server` whose
+# Consumer-entrypoint coverage off a `DurableObjectRef`, exercising the
+# remote-lease, scheduler-pull, and bounded re-resolve routes end-to-end. The
+# remote paths run a real `Rpc::Server` whose
 # `bidi_handler` is a `BidiDispatcher`, so each test drives the full
 # DurableObjectRef -> rpc_client_factory -> Client -> Server -> dispatcher ->
 # object handler round-trip over localhost gRPC. Mirrors
@@ -42,13 +42,12 @@ class DurababbleBidiConsumerTest < DurababbleTestCase
     @durababble_backend = nil
   end
 
-  # 5.1
   test "routes a bidi to the worker that holds the object lease" do
     object_class = Class.new(Durababble::DurableObject) do
       object_type "bidi_consumer_route"
       expose_bidi def echo(channel, prefix)
         while (msg = channel.receive)
-          channel.send("#{prefix}:#{msg}")
+          channel.emit("#{prefix}:#{msg}")
         end
       end
     end
@@ -65,8 +64,8 @@ class DurababbleBidiConsumerTest < DurababbleTestCase
 
       replies = []
       object_class.at("echo-1", store:).echo("E") do |channel|
-        %w[a b c].each do |msg|
-          channel.send(msg)
+        ["a", "b", "c"].each do |msg|
+          channel.emit(msg)
           replies << channel.receive
         end
       end
@@ -75,13 +74,12 @@ class DurababbleBidiConsumerTest < DurababbleTestCase
     end.wait
   end
 
-  # 5.2
   test "bootstraps an owner via upsert_target_activation and routes remote" do
     object_class = Class.new(Durababble::DurableObject) do
       object_type "bidi_consumer_pull"
       expose_bidi def echo(channel, prefix)
         while (msg = channel.receive)
-          channel.send("#{prefix}:#{msg}")
+          channel.emit("#{prefix}:#{msg}")
         end
       end
     end
@@ -107,8 +105,8 @@ class DurababbleBidiConsumerTest < DurababbleTestCase
       replies = []
       with_bidi_pull_tunables(timeout: 5.0, poll_interval: 0.02, reupsert_interval: 0.2) do
         object_class.at("echo-1", store:).echo("E") do |channel|
-          %w[a b c].each do |msg|
-            channel.send(msg)
+          ["a", "b", "c"].each do |msg|
+            channel.emit(msg)
             replies << channel.receive
           end
         end
@@ -119,7 +117,6 @@ class DurababbleBidiConsumerTest < DurababbleTestCase
     end.wait
   end
 
-  # 5.3
   test "raises NoActiveLease with no lease and no local host after the pull timeout" do
     # Same unsoundness fix as the stream lane: a plain consumer (no
     # `Durababble.local_stream_host`, reset before every test) must NOT run the
@@ -129,24 +126,23 @@ class DurababbleBidiConsumerTest < DurababbleTestCase
     object_class = Class.new(Durababble::DurableObject) do
       object_type "bidi_consumer_no_owner"
       expose_bidi def echo(channel)
-        channel.send(channel.receive)
+        channel.emit(channel.receive)
       end
     end
 
     with_bidi_pull_tunables(timeout: 0.5, poll_interval: 0.05, reupsert_interval: 0.2) do
       assert_raises(Durababble::WorkflowRpc::NoActiveLease) do
-        object_class.at("missing-1", store:).echo { |channel| channel.send("x") }
+        object_class.at("missing-1", store:).echo { |channel| channel.emit("x") }
       end
     end
   end
 
-  # 5.4
   test "ends with StaleLease when the lease moves mid-conversation" do
     object_class = Class.new(Durababble::DurableObject) do
       object_type "bidi_consumer_lease_move"
       expose_bidi def stream_ticks(channel)
         loop do
-          channel.send("tick")
+          channel.emit("tick")
           Kernel.sleep(0.02)
         end
       end
@@ -154,7 +150,7 @@ class DurababbleBidiConsumerTest < DurababbleTestCase
 
     Async do
       # Short renewal interval so the host notices the hand-off (and flips
-      # `entry.lost`, which the next handler `send` raises as `StaleLease`)
+      # `entry.lost`, which the next handler `emit` raises as `StaleLease`)
       # within a fraction of a second instead of the default cadence.
       server = start_dispatch_server(objects: [object_class], renew_interval: 0.1)
       store.claim_object_lease(
@@ -171,7 +167,7 @@ class DurababbleBidiConsumerTest < DurababbleTestCase
           ref.stream_ticks do |channel|
             # One interaction first, so the consumer treats a later StaleLease as
             # terminal (no transparent re-resolve once frames have flowed).
-            assert_equal "tick", channel.receive
+            assert_equal("tick", channel.receive)
             move_object_lease(object_class.object_type, "ticker-1", to: "node-other")
             loop { channel.receive }
           end
@@ -180,12 +176,11 @@ class DurababbleBidiConsumerTest < DurababbleTestCase
     end.wait
   end
 
-  # 5.5
   test "returns the block's value to the caller" do
     object_class = Class.new(Durababble::DurableObject) do
       object_type "bidi_consumer_block_value"
       expose_bidi def greet(channel)
-        channel.send("hello")
+        channel.emit("hello")
         channel.close_send
       end
     end
@@ -206,16 +201,15 @@ class DurababbleBidiConsumerTest < DurababbleTestCase
         "wrapped:#{reply}"
       end
 
-      assert_equal "wrapped:hello", result
+      assert_equal("wrapped:hello", result)
     end.wait
   end
 
-  # 5.6
   test "re-resolves once on an immediate StaleLease before any interaction" do
     object_class = Class.new(Durababble::DurableObject) do
       object_type "bidi_consumer_reresolve"
       expose_bidi def greet(channel)
-        channel.send("hello")
+        channel.emit("hello")
         channel.close_send
       end
     end
@@ -227,7 +221,7 @@ class DurababbleBidiConsumerTest < DurababbleTestCase
       # single frame — so `interacted?` is false and the consumer re-resolves.
       serving = start_dispatch_server(objects: [object_class])
       stale_contacted = false
-      stale = start_raw_bidi_server do |channel:, **|
+      stale = start_raw_bidi_server do |**|
         stale_contacted = true
         move_object_lease(object_class.object_type, "greet-1", to: serving.node_id)
         raise Durababble::WorkflowRpc::StaleLease, "handed off to #{serving.node_id}"
@@ -241,14 +235,13 @@ class DurababbleBidiConsumerTest < DurababbleTestCase
         lease_seconds: 60,
       )
 
-      result = object_class.at("greet-1", store:).greet { |channel| channel.receive }
+      result = object_class.at("greet-1", store:).greet(&:receive)
 
-      assert stale_contacted, "expected the first (stale) owner to be contacted before re-resolve"
-      assert_equal "hello", result
+      assert(stale_contacted, "expected the first (stale) owner to be contacted before re-resolve")
+      assert_equal("hello", result)
     end.wait
   end
 
-  # 5.7
   test "does not re-resolve after any interaction has occurred" do
     object_class = Class.new(Durababble::DurableObject) do
       object_type "bidi_consumer_no_reresolve"
@@ -280,12 +273,12 @@ class DurababbleBidiConsumerTest < DurababbleTestCase
       ref = object_class.at("once-1", store:)
       assert_raises(Durababble::WorkflowRpc::StaleLease) do
         ref.echo_once do |channel|
-          channel.send("a")
+          channel.emit("a")
           channel.receive
         end
       end
 
-      assert_equal 1, contacts, "an interacted conversation must not be re-resolved"
+      assert_equal(1, contacts, "an interacted conversation must not be re-resolved")
     end.wait
   end
 

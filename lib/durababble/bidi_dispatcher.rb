@@ -7,7 +7,7 @@ module Durababble
   # Server-side handler for `call_bidi` RPCs. Resolves the target durable-object
   # class from the request, binds an owner-local instance, then invokes the
   # `expose_bidi` method, passing the live `BidiChannel` as the method's first
-  # positional argument so the handler can interleave `channel.send` /
+  # positional argument so the handler can interleave `channel.emit` /
   # `channel.receive` for the life of the conversation.
   #
   # Bidi is object-only for v1: there is no workflow lane (a workflow's
@@ -19,7 +19,7 @@ module Durababble
   # The lease is held through an `ObjectStreamHost` (refcounted on this node,
   # renewed by an Async task) when one is wired. Lease loss tears the
   # conversation down with `StaleLease`: a `BidiLeaseChannel` wrapper raises it
-  # on the next `send`, and — because the handler is usually blocked in
+  # on the next `emit`, and — because the handler is usually blocked in
   # `receive` — `receive` itself races the blocking read against the `lost`
   # flag so a hand-off cannot strand the handler. When no host is wired the
   # dispatcher still requires the current object lease to belong to this node,
@@ -142,7 +142,7 @@ module Durababble
 
     # Wraps the server-side `BidiChannel` for an object conversation so the
     # handler fails fast when this node has lost the unified object lease.
-    # `ObjectStreamHost` flips `entry.lost` in its renewal task; `send` raises
+    # `ObjectStreamHost` flips `entry.lost` in its renewal task; `emit` raises
     # `StaleLease` on the next attempt, and `receive` races the blocking read
     # against the flag so a handler parked in `receive` (the common case) is not
     # stranded by a hand-off.
@@ -169,16 +169,15 @@ module Durababble
       end
 
       #: (Object?) -> Object?
-      def send(value)
+      def emit(value)
         raise_stale_lease if @entry.lost
 
-        @inner.send(value)
+        @inner.emit(value)
       end
-      alias_method :emit, :send
 
       #: (Object?) -> BidiLeaseChannel
       def <<(value)
-        send(value)
+        emit(value)
         self
       end
 
@@ -196,26 +195,24 @@ module Durababble
 
         receiver = task.async { @inner.receive } #: as untyped
         loop do
-          begin
-            return task.with_timeout(LOST_POLL_INTERVAL) { receiver.wait }
-          rescue Async::TimeoutError
-            next unless @entry.lost
+          return task.with_timeout(LOST_POLL_INTERVAL) { receiver.wait }
+        rescue Async::TimeoutError
+          next unless @entry.lost
 
-            receiver.stop
-            raise_stale_lease
-          end
+          receiver.stop
+          raise_stale_lease
         end
       end
 
       #: () ?{ (Object?) -> void } -> (BidiLeaseChannel | Enumerator[Object?])
-      def each
-        return enum_for(:each) unless block_given?
+      def each(&block)
+        return enum_for(:each) unless block
 
         loop do
           value = receive
           break if value.nil? && @inner.eof?
 
-          yield value
+          block.call(value)
         end
         self
       end

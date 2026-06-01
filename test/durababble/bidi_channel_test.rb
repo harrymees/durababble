@@ -5,11 +5,11 @@ require "async"
 require "timeout"
 require_relative "../test_helper"
 
-# Level 4 of the `expose_bidi` test manifest: send/receive unit semantics for
-# `Rpc::BidiChannel` over two injected in-memory ports, no transport and no DB.
-# The channel is symmetric, so a single port double serves as both a send sink
-# (`write`/`close_write`/`closed?`) and a receive source (`read`, nil at EOF).
-# `receive`/`each` require a reactor, so those tests run inside `Sync { }`.
+# Send/receive unit semantics for `Rpc::BidiChannel` over two injected in-memory
+# ports, no transport and no DB. The channel is symmetric, so a single port
+# double serves as both a send sink (`write`/`close_write`/`closed?`) and a
+# receive source (`read`, nil at EOF). `receive`/`each` require a reactor, so
+# those tests run inside `Sync { }`.
 class DurababbleBidiChannelTest < DurababbleTestCase
   BidiChannel = Durababble::Rpc::BidiChannel
   BidiFrame = Durababble::Rpc::Messages::BidiFrame
@@ -48,12 +48,11 @@ class DurababbleBidiChannelTest < DurababbleTestCase
     end
   end
 
-  # 4.1
-  test "send writes a value frame to the send port" do
+  test "emit writes a value frame to the send port" do
     send_port = InMemoryPort.new
     channel = BidiChannel.new(send_port:, recv_port: InMemoryPort.new)
 
-    channel.send("hello")
+    channel.emit("hello")
 
     assert_equal 1, send_port.written.length
     frame = send_port.written.first
@@ -61,31 +60,17 @@ class DurababbleBidiChannelTest < DurababbleTestCase
     assert_equal "hello", frame.value
   end
 
-  # 4.2
-  test "send aliases emit and <<" do
+  test "emit returns the value and << chains" do
     send_port = InMemoryPort.new
     channel = BidiChannel.new(send_port:, recv_port: InMemoryPort.new)
 
-    assert_equal "a", channel.send("a")
-    assert_equal "b", channel.emit("b")
-    chained = channel << "c"
+    assert_equal "a", channel.emit("a")
+    chained = channel << "b"
 
     assert_same channel, chained
-    assert_equal %w[a b c], send_port.written.map(&:value)
+    assert_equal ["a", "b"], send_port.written.map(&:value)
   end
 
-  # 4.3
-  test "send overrides Object#send but __send__ still dispatches methods" do
-    send_port = InMemoryPort.new
-    channel = BidiChannel.new(send_port:, recv_port: InMemoryPort.new)
-
-    channel.send(:not_a_method)
-
-    assert_equal [:not_a_method], send_port.written.map(&:value)
-    assert_equal false, channel.__send__(:cancelled?)
-  end
-
-  # 4.4
   test "receive returns the next inbound value" do
     recv_port = InMemoryPort.new([BidiFrame.new(kind: :value, value: "first")])
     channel = BidiChannel.new(send_port: InMemoryPort.new, recv_port:)
@@ -93,7 +78,6 @@ class DurababbleBidiChannelTest < DurababbleTestCase
     assert_equal "first", Sync { channel.receive }
   end
 
-  # 4.5
   test "receive returns nil at clean EOF" do
     channel = BidiChannel.new(send_port: InMemoryPort.new, recv_port: InMemoryPort.new)
 
@@ -104,7 +88,6 @@ class DurababbleBidiChannelTest < DurababbleTestCase
     end
   end
 
-  # 4.6
   test "receive re-raises a terminal error frame" do
     error_frame = BidiFrame.new(
       kind: :error,
@@ -124,7 +107,6 @@ class DurababbleBidiChannelTest < DurababbleTestCase
     assert channel.eof?
   end
 
-  # 4.7
   test "each yields every value then stops at EOF" do
     frames = [
       BidiFrame.new(kind: :value, value: 1),
@@ -143,7 +125,6 @@ class DurababbleBidiChannelTest < DurababbleTestCase
     assert_kind_of Enumerator, enum
   end
 
-  # 4.8
   test "close_send half-closes the send direction and aliases close_write" do
     send_port = InMemoryPort.new
     recv_port = InMemoryPort.new([BidiFrame.new(kind: :value, value: "late")])
@@ -151,24 +132,22 @@ class DurababbleBidiChannelTest < DurababbleTestCase
 
     channel.close_send
     assert send_port.closed?
-    assert_raises(BidiChannel::Closed) { channel.send("nope") }
+    assert_raises(BidiChannel::Closed) { channel.emit("nope") }
     assert_equal "late", Sync { channel.receive } # receive still works after half-close
 
     other = BidiChannel.new(send_port: InMemoryPort.new, recv_port: InMemoryPort.new)
     other.close_write # alias
-    assert_raises(BidiChannel::Closed) { other.send("nope") }
+    assert_raises(BidiChannel::Closed) { other.emit("nope") }
   end
 
-  # 4.9
-  test "send after close_send raises a closed error" do
+  test "emit after close_send raises a closed error" do
     channel = BidiChannel.new(send_port: InMemoryPort.new, recv_port: InMemoryPort.new)
     channel.close_send
 
-    error = assert_raises(BidiChannel::Closed) { channel.send("x") }
+    error = assert_raises(BidiChannel::Closed) { channel.emit("x") }
     assert_match(/closed bidi channel/, error.message)
   end
 
-  # 4.10
   test "closed? reflects both directions being done" do
     channel = BidiChannel.new(send_port: InMemoryPort.new, recv_port: InMemoryPort.new)
 
@@ -182,7 +161,6 @@ class DurababbleBidiChannelTest < DurababbleTestCase
     end
   end
 
-  # 4.11
   test "cancelled? reflects the send port being closed/reset" do
     send_port = InMemoryPort.new
     channel = BidiChannel.new(send_port:, recv_port: InMemoryPort.new)
@@ -192,7 +170,6 @@ class DurababbleBidiChannelTest < DurababbleTestCase
     assert channel.cancelled?
   end
 
-  # 4.12
   test "receive off the reactor raises NotOnReactor" do
     channel = BidiChannel.new(
       send_port: InMemoryPort.new,
@@ -202,17 +179,16 @@ class DurababbleBidiChannelTest < DurababbleTestCase
     assert_raises(Durababble::ResultStream::NotOnReactor) { channel.receive }
   end
 
-  # 4.13
-  test "send and receive round-trip through a paired in-memory channel" do
+  test "emit and receive round-trip through a paired in-memory channel" do
     a_to_b = InMemoryPort.new
     b_to_a = InMemoryPort.new
     client = BidiChannel.new(send_port: a_to_b, recv_port: b_to_a)
     server = BidiChannel.new(send_port: b_to_a, recv_port: a_to_b)
 
     Sync do
-      client.send("ping")
+      client.emit("ping")
       assert_equal "ping", server.receive
-      server.send("pong")
+      server.emit("pong")
       assert_equal "pong", client.receive
 
       client.close_send
@@ -225,11 +201,10 @@ class DurababbleBidiChannelTest < DurababbleTestCase
     end
   end
 
-  # 4.14
-  test "interaction count increments on send and receive for bounded re-resolve" do
+  test "interaction count increments on emit and receive for bounded re-resolve" do
     sender = BidiChannel.new(send_port: InMemoryPort.new, recv_port: InMemoryPort.new)
     refute sender.interacted?
-    sender.send("x")
+    sender.emit("x")
     assert sender.interacted?
 
     receiver = BidiChannel.new(
@@ -241,13 +216,12 @@ class DurababbleBidiChannelTest < DurababbleTestCase
     assert receiver.interacted?
   end
 
-  # 4.15
   test "nil values are transmissible and distinct from EOF" do
     a_to_b = InMemoryPort.new
     client = BidiChannel.new(send_port: a_to_b, recv_port: InMemoryPort.new)
     server = BidiChannel.new(send_port: InMemoryPort.new, recv_port: a_to_b)
 
-    client.send(nil) # a real nil value, not a half-close
+    client.emit(nil) # a real nil value, not a half-close
     frame = a_to_b.written.first
     assert_equal :value, frame.kind
     assert_nil frame.value

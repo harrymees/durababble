@@ -28,19 +28,18 @@ class DurababbleRpcBidiTest < DurababbleTestCase
     @durababble_backend = nil
   end
 
-  # 3.1
   test "round-trips values in both directions then ends cleanly" do
     with_bidi_server(->(channel:, **) do
       while (msg = channel.receive)
-        channel.send("echo:#{msg}")
+        channel.emit("echo:#{msg}")
       end
     end) do |server|
       client = Durababble::Rpc::Client.new(address: server.address)
 
       replies = []
       client.call_bidi(worker_pool: "default", class_name: "Echo", durable_object_id: "echo-1", method: "echo", args: {}) do |channel|
-        %w[a b c].each do |msg|
-          channel.send(msg)
+        ["a", "b", "c"].each do |msg|
+          channel.emit(msg)
           replies << channel.receive
         end
       end
@@ -49,7 +48,6 @@ class DurababbleRpcBidiTest < DurababbleTestCase
     end
   end
 
-  # 3.2
   test "server receives the open frame request fields" do
     seen = Async::Queue.new
     with_bidi_server(->(request:, args:, channel:) do
@@ -70,10 +68,9 @@ class DurababbleRpcBidiTest < DurababbleTestCase
     end
   end
 
-  # 3.3
   test "client receives server-initiated values before sending anything" do
     with_bidi_server(->(channel:, **) do
-      channel.send(:pushed)
+      channel.emit(:pushed)
       channel.close_send
     end) do |server|
       client = Durababble::Rpc::Client.new(address: server.address)
@@ -87,7 +84,6 @@ class DurababbleRpcBidiTest < DurababbleTestCase
     end
   end
 
-  # 3.4
   test "client half-close delivers nil to the server receive loop" do
     seen = Async::Queue.new
     with_bidi_server(->(channel:, **) do
@@ -100,7 +96,7 @@ class DurababbleRpcBidiTest < DurababbleTestCase
       client = Durababble::Rpc::Client.new(address: server.address)
 
       client.call_bidi(worker_pool: "default", method: "drain", args: {}) do |channel|
-        channel.send(:only)
+        channel.emit(:only)
         channel.close_send
       end
 
@@ -108,11 +104,10 @@ class DurababbleRpcBidiTest < DurababbleTestCase
     end
   end
 
-  # 3.5
   test "server half-close delivers nil to the client receive loop" do
     with_bidi_server(->(channel:, **) do
-      channel.send(:a)
-      channel.send(:b)
+      channel.emit(:a)
+      channel.emit(:b)
       channel.close_send
     end) do |server|
       client = Durababble::Rpc::Client.new(address: server.address)
@@ -129,10 +124,9 @@ class DurababbleRpcBidiTest < DurababbleTestCase
     end
   end
 
-  # 3.6
   test "re-raises a handler error after delivering prior values" do
     with_bidi_server(->(channel:, **) do
-      channel.send(:first)
+      channel.emit(:first)
       raise Durababble::WorkflowRpc::StaleLease, "lease lost mid-bidi"
     end) do |server|
       client = Durababble::Rpc::Client.new(address: server.address)
@@ -149,16 +143,14 @@ class DurababbleRpcBidiTest < DurababbleTestCase
     end
   end
 
-  # 3.7
   test "maps an unreachable node to NodeUnavailable" do
     client = Durababble::Rpc::Client.new(address: "127.0.0.1:1", timeout: 0.5)
 
     assert_raises(Durababble::WorkflowRpc::NodeUnavailable) do
-      client.call_bidi(worker_pool: "default", method: "chat", args: {}) { |channel| channel.receive }
+      client.call_bidi(worker_pool: "default", method: "chat", args: {}, &:receive)
     end
   end
 
-  # 3.8
   test "times out an idle conversation after headers arrive" do
     with_bidi_server(->(channel:, **) do
       sleep(0.01) until channel.cancelled?
@@ -167,18 +159,17 @@ class DurababbleRpcBidiTest < DurababbleTestCase
 
       Async::Task.current.with_timeout(2) do
         assert_raises(Durababble::WorkflowRpc::NodeUnavailable) do
-          client.call_bidi(worker_pool: "default", method: "chat", args: {}) { |channel| channel.receive }
+          client.call_bidi(worker_pool: "default", method: "chat", args: {}, &:receive)
         end
       end
     end
   end
 
-  # 3.9
   test "closing the client mid-conversation cancels the server handler" do
     observed_cancel = Async::Queue.new
     client_bailed = Class.new(StandardError)
     with_bidi_server(->(channel:, **) do
-      channel.send(:tick)
+      channel.emit(:tick)
       sleep(0.01) until channel.cancelled?
       observed_cancel.enqueue(:cancelled)
     end) do |server|
@@ -195,7 +186,6 @@ class DurababbleRpcBidiTest < DurababbleTestCase
     end
   end
 
-  # 3.10
   test "enforces bidi open-frame argument byte limits before sending" do
     args = { "body" => "x" * 64 }
     size = Durababble::Rpc::SERIALIZER.dump(args).bytesize
@@ -213,7 +203,7 @@ class DurababbleRpcBidiTest < DurababbleTestCase
 
       error = with_payload_limit(:rpc_argument, size - 1) do
         assert_raises(Durababble::PayloadTooLarge) do
-          client.call_bidi(worker_pool: "default", method: "chat", args:) { |channel| channel.receive }
+          client.call_bidi(worker_pool: "default", method: "chat", args:, &:receive)
         end
       end
       assert_equal(:rpc_argument, error.surface)
@@ -222,7 +212,6 @@ class DurababbleRpcBidiTest < DurababbleTestCase
     end
   end
 
-  # 3.11
   test "enforces bidi open-frame argument byte limits server-side" do
     args = { "body" => "x" * 64 }
     size = Durababble::Rpc::SERIALIZER.dump(args).bytesize
@@ -246,14 +235,13 @@ class DurababbleRpcBidiTest < DurababbleTestCase
     end
   end
 
-  # 3.12
   test "transmits large mid-conversation values without a per-message byte limit" do
     open_args = {}
     open_size = Durababble::Rpc::SERIALIZER.dump(open_args).bytesize
     big = "x" * 4096
     with_bidi_server(->(channel:, **) do
       while (msg = channel.receive)
-        channel.send(msg)
+        channel.emit(msg)
       end
     end) do |server|
       client = Durababble::Rpc::Client.new(address: server.address)
@@ -261,7 +249,7 @@ class DurababbleRpcBidiTest < DurababbleTestCase
       received = nil
       with_payload_limit(:rpc_argument, open_size) do
         client.call_bidi(worker_pool: "default", method: "echo", args: open_args) do |channel|
-          channel.send(big)
+          channel.emit(big)
           received = channel.receive
         end
       end
@@ -270,7 +258,6 @@ class DurababbleRpcBidiTest < DurababbleTestCase
     end
   end
 
-  # 3.13
   test "unauthenticated open is rejected trailers-only before any data" do
     handler_calls = []
     with_bidi_server(
@@ -283,13 +270,12 @@ class DurababbleRpcBidiTest < DurababbleTestCase
       client = Durababble::Rpc::Client.new(address: server.address)
 
       assert_raises(Durababble::Rpc::Unauthenticated) do
-        client.call_bidi(worker_pool: "default", method: "chat", args: {}) { |channel| channel.receive }
+        client.call_bidi(worker_pool: "default", method: "chat", args: {}, &:receive)
       end
       assert_empty(handler_calls)
     end
   end
 
-  # 3.14
   test "a missing bidi handler raises UnknownCommand" do
     with_bidi_server(nil) do |server|
       client = Durababble::Rpc::Client.new(address: server.address)
@@ -300,13 +286,12 @@ class DurababbleRpcBidiTest < DurababbleTestCase
     end
   end
 
-  # 3.15
   test "resumes delivery after the peer idles past the poll window" do
     idle_gap = Durababble::Rpc::STREAM_POLL_TIMEOUT * 3
     with_bidi_server(->(channel:, **) do
-      channel.send(:before_idle)
+      channel.emit(:before_idle)
       sleep(idle_gap)
-      channel.send(:after_idle)
+      channel.emit(:after_idle)
       channel.close_send
     end) do |server|
       client = Durababble::Rpc::Client.new(address: server.address)
@@ -320,12 +305,11 @@ class DurababbleRpcBidiTest < DurababbleTestCase
     end
   end
 
-  # 3.16
   test "interleaves sends and receives without deadlock" do
     rounds = 50
     with_bidi_server(->(channel:, **) do
       while (msg = channel.receive)
-        channel.send(msg * 2)
+        channel.emit(msg * 2)
       end
     end) do |server|
       client = Durababble::Rpc::Client.new(address: server.address)
@@ -333,7 +317,7 @@ class DurababbleRpcBidiTest < DurababbleTestCase
       results = []
       client.call_bidi(worker_pool: "default", method: "double", args: {}) do |channel|
         (1..rounds).each do |i|
-          channel.send(i)
+          channel.emit(i)
           results << channel.receive
         end
       end

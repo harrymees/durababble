@@ -27,18 +27,20 @@ module Durababble
     class << self
       #: () -> WorkflowExecution?
       def current
-        fiber = Fiber.current #: as untyped
-        fiber.durababble_workflow_execution #: as WorkflowExecution?
+        fiber = Fiber.current
+        fiber.durababble_workflow_execution
       end
 
       #: (Object?) { () -> Object? } -> Object?
       def with_current(execution, &block)
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         previous = fiber.durababble_workflow_execution
         fiber.durababble_workflow_execution = execution
-        block.call
-      ensure
-        fiber.durababble_workflow_execution = previous
+        begin
+          block.call
+        ensure
+          fiber.durababble_workflow_execution = previous
+        end
       end
     end
   end
@@ -47,18 +49,20 @@ module Durababble
     class << self
       #: () -> StepContext?
       def current
-        fiber = Fiber.current #: as untyped
-        fiber.durababble_step_context #: as StepContext?
+        fiber = Fiber.current
+        fiber.durababble_step_context
       end
 
       #: (StepContext?) { () -> Object? } -> Object?
       def with_current(context, &block)
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         previous = fiber.durababble_step_context
         fiber.durababble_step_context = context
-        block.call
-      ensure
-        fiber.durababble_step_context = previous
+        begin
+          block.call
+        ensure
+          fiber.durababble_step_context = previous
+        end
       end
     end
   end
@@ -67,18 +71,20 @@ module Durababble
     class << self
       #: () -> Object?
       def current
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         fiber.durababble_object_command_context
       end
 
       #: (Object?) { () -> Object? } -> Object?
       def with_current(object, &block)
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         previous = fiber.durababble_object_command_context
         fiber.durababble_object_command_context = object
-        block.call
-      ensure
-        fiber.durababble_object_command_context = previous
+        begin
+          block.call
+        ensure
+          fiber.durababble_object_command_context = previous
+        end
       end
     end
   end
@@ -90,20 +96,22 @@ module Durababble
   # whether the consumer has gone away.
   module StreamExecutionContext
     class << self
-      #: () -> untyped
+      #: () -> Cancellable?
       def current
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         fiber.durababble_stream_writer
       end
 
-      #: (untyped) { () -> Object? } -> Object?
+      #: (Cancellable?) { () -> Object? } -> Object?
       def with_current(writer, &block)
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         previous = fiber.durababble_stream_writer
         fiber.durababble_stream_writer = writer
-        block.call
-      ensure
-        fiber.durababble_stream_writer = previous
+        begin
+          block.call
+        ensure
+          fiber.durababble_stream_writer = previous
+        end
       end
     end
   end
@@ -114,20 +122,22 @@ module Durababble
   # read it to learn whether the caller hung up or the lease was lost.
   module BidiExecutionContext
     class << self
-      #: () -> untyped
+      #: () -> Cancellable?
       def current
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         fiber.durababble_bidi_channel
       end
 
-      #: (untyped) { () -> Object? } -> Object?
+      #: (Cancellable?) { () -> Object? } -> Object?
       def with_current(channel, &block)
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         previous = fiber.durababble_bidi_channel
         fiber.durababble_bidi_channel = channel
-        block.call
-      ensure
-        fiber.durababble_bidi_channel = previous
+        begin
+          block.call
+        ensure
+          fiber.durababble_bidi_channel = previous
+        end
       end
     end
   end
@@ -136,18 +146,20 @@ module Durababble
     class << self
       #: () -> bool
       def current
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         !!fiber.durababble_workflow_query_context
       end
 
       #: (bool) { () -> Object? } -> Object?
       def with_current(context, &block)
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         previous = fiber.durababble_workflow_query_context
         fiber.durababble_workflow_query_context = context
-        block.call
-      ensure
-        fiber.durababble_workflow_query_context = previous
+        begin
+          block.call
+        ensure
+          fiber.durababble_workflow_query_context = previous
+        end
       end
     end
   end
@@ -156,18 +168,20 @@ module Durababble
     class << self
       #: () -> Object?
       def current
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         fiber.durababble_object_query_context
       end
 
       #: (Object?) { () -> Object? } -> Object?
       def with_current(object, &block)
-        fiber = Fiber.current #: as untyped
+        fiber = Fiber.current
         previous = fiber.durababble_object_query_context
         fiber.durababble_object_query_context = object
-        block.call
-      ensure
-        fiber.durababble_object_query_context = previous
+        begin
+          block.call
+        ensure
+          fiber.durababble_object_query_context = previous
+        end
       end
     end
   end

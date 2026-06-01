@@ -164,7 +164,7 @@ module Durababble
 
     # Symmetric duplex handle for a `CallBidi` RPC, used identically on both ends:
     # the client builds one over its (request_body, response_body) pair and the
-    # server over its (output, input) pair. `send`/`emit`/`<<` write application
+    # server over its (output, input) pair. `emit`/`<<` write application
     # values as `Messages::BidiFrame`; `receive`/`each` read them back. A `nil`
     # from `receive` means the peer half-closed (clean EOF), and a terminal
     # `:error` frame is re-raised as the original error. async-grpc owns the
@@ -198,11 +198,11 @@ module Durababble
         @interactions = 0
       end
 
-      # Sends one application value to the peer. Overrides `Object#send`, so
-      # internal dispatch within this class uses `__send__`/`public_send`.
-      # Returns the value so it composes; the `<<` alias returns self.
+      # Sends one application value to the peer. Named `emit` rather than `send`
+      # so it does not shadow `Object#send`. Returns the value so it composes;
+      # the `<<` alias returns self.
       #: (Object?) -> Object?
-      def send(value)
+      def emit(value)
         raise Closed, "cannot send on a closed bidi channel" if @send_closed
 
         port = @send_port #: as untyped
@@ -210,11 +210,10 @@ module Durababble
         @interactions += 1
         value
       end
-      alias_method :emit, :send
 
       #: (Object?) -> BidiChannel
       def <<(value)
-        send(value)
+        emit(value)
         self
       end
 
@@ -230,14 +229,14 @@ module Durababble
       # Yields each value from the peer until EOF; returns an Enumerator without
       # a block. Like `receive`, must run on a reactor.
       #: () ?{ (Object?) -> void } -> (BidiChannel | Enumerator[Object?])
-      def each
-        return enum_for(:each) unless block_given?
+      def each(&block)
+        return enum_for(:each) unless block
 
         loop do
           value = pull
           break if value.equal?(EOF)
 
-          yield value
+          block.call(value)
         end
         self
       end
@@ -462,7 +461,7 @@ module Durababble
       # after the server finishes. Like streams, bidi RPCs are fenced server-side
       # by lease ownership and observe a hand-off through a terminal `StaleLease`
       # rather than a rejected request, so they do not send `expected_worker_id`.
-      #: (**Object?) { (BidiChannel) -> void } -> void
+      #: (**Object?) ?{ (BidiChannel) -> Object? } -> Object?
       def call_bidi(**kwargs, &block)
         raise ArgumentError, "call_bidi requires a block" unless block
 
@@ -616,11 +615,10 @@ module Durababble
       # `Messages::BidiFrame`s; this method opens the stream, hands a `BidiChannel`
       # to the caller's block, then half-closes, drains any trailing server frames
       # (so a terminal `:error` surfaces), and verifies the final status.
-      #: (Messages::TransientRequest) { (BidiChannel) -> void } -> void
+      #: (Messages::TransientRequest) { (BidiChannel) -> Object? } -> Object?
       def open_bidi(request, &block)
         with_rpc_errors do
           Sync do |task|
-            request_body = nil
             response = nil
             response_body = nil
             begin
@@ -647,9 +645,13 @@ module Durababble
         service = Interface.new(SERVICE_NAME)
         request_body = Protocol::GRPC::Body::WritableBody.new(message_class: Messages::BidiFrame)
         request_body.write(Messages::BidiFrame.new(kind: :open, request:))
+        # No `grpc-timeout` deadline: the client owns the bidi deadline locally
+        # (`recv_timeout` on its `BidiChannel`). Propagating `@timeout` as a
+        # server deadline would both cap legitimately long-lived conversations
+        # and race the client's idle timeout — the server's expiry frame would
+        # surface as a generic `RemoteError` instead of `NodeUnavailable`.
         headers = Protocol::GRPC::Methods.build_headers(
           metadata: {},
-          timeout: @timeout,
           content_type: "application/grpc+proto",
         )
         response = client.call(Protocol::HTTP::Request["POST", service.path(:CallBidi), headers, request_body])
@@ -667,7 +669,7 @@ module Durababble
       # `ref.chat { |ch| ...; result }` resolves to `result`, matching a plain
       # method call. A handler error surfaces from `drain_bidi`/`check_grpc_status!`
       # instead, so the value is only returned on a fully clean conversation.
-      #: (Object, Object, Object?) { (BidiChannel) -> void } -> Object?
+      #: (Object, Object, Object?) { (BidiChannel) -> Object? } -> Object?
       def run_bidi_block(request_body, response, response_body, &block)
         raise Unavailable, "bidi stream produced no response body" unless response_body
 

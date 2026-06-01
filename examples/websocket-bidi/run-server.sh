@@ -18,4 +18,4 @@ if [[ -z "${DURABABBLE_DATABASE_URL:-}" ]]; then
   )"
 fi
 
-exec mise exec -- bundle exec ruby examples/guessing-game/guessing_game.rb
+exec mise exec -- bundle exec ruby examples/websocket-bidi/server.rb

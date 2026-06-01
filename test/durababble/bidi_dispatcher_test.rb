@@ -5,12 +5,11 @@ require_relative "../test_helper"
 require "async"
 
 # Unit coverage for the bidi pieces that need neither a database nor a live
-# transport: the `expose_bidi` DSL registration (Level 1) and the server-side
-# `BidiDispatcher` driven against a fake store + capturing in-memory channel
-# (Level 2). Mirrors `DurababbleStreamDispatcherTest`. See
-# EXPOSE_BIDI_TEST_MANIFEST.md for the row-by-row invariants (1.1-1.7, 2.1-2.13).
+# transport: the `expose_bidi` DSL registration and the server-side
+# `BidiDispatcher` driven against a fake store + capturing in-memory channel.
+# Mirrors `DurababbleStreamDispatcherTest`.
 class DurababbleBidiDispatcherTest < DurababbleTestCase
-  # Stands in for a live `BidiChannel`: records every `send`, feeds a scripted
+  # Stands in for a live `BidiChannel`: records every `emit`, feeds a scripted
   # list of inbound values to `receive` (then `nil` at EOF), and exposes a
   # settable `cancelled?`. Implements the full channel surface the handler may
   # touch so the dispatcher runs without a duplex body.
@@ -26,15 +25,14 @@ class DurababbleBidiDispatcherTest < DurababbleTestCase
       @interactions = 0
     end
 
-    def send(value)
+    def emit(value)
       @sent << value
       @interactions += 1
       value
     end
-    alias_method :emit, :send
 
     def <<(value)
-      send(value)
+      emit(value)
       self
     end
 
@@ -242,9 +240,9 @@ class DurababbleBidiDispatcherTest < DurababbleTestCase
       expose_bidi :converse
       define_method(:converse) do |channel|
         while (msg = channel.receive)
-          channel.send("echo:#{msg}")
+          channel.emit("echo:#{msg}")
         end
-        channel.send("done")
+        channel.emit("done")
       end
     end
     channel = CapturingChannel.new(inbound: ["a", "b"])
@@ -260,7 +258,7 @@ class DurababbleBidiDispatcherTest < DurababbleTestCase
     object_class = Class.new(Durababble::DurableObject) do
       object_type "bidi_unowned"
       expose_bidi :converse
-      define_method(:converse) { |channel| channel.send("should not run") }
+      define_method(:converse) { |channel| channel.emit("should not run") }
     end
     store = FakeStreamStore.new
     store.define_singleton_method(:current_object_lease) { |_object_type, _object_id| nil }
@@ -278,7 +276,7 @@ class DurababbleBidiDispatcherTest < DurababbleTestCase
       object_type "bidi_args"
       expose_bidi :chat
       define_method(:chat) do |channel, prefix, limit:|
-        limit.times { |index| channel.send("#{prefix}-#{index}") }
+        limit.times { |index| channel.emit("#{prefix}-#{index}") }
       end
     end
     channel = CapturingChannel.new
@@ -303,7 +301,7 @@ class DurababbleBidiDispatcherTest < DurababbleTestCase
       const_set(:MUTATION_STORE, mutation_store)
       object_type "bidi_query_guard"
       expose_bidi :unsafe
-      define_method(:unsafe) do |channel|
+      define_method(:unsafe) do |_channel|
         self.class::STARTER.enqueue({}, store: self.class::MUTATION_STORE, worker_pool: "default")
       end
     end
@@ -329,12 +327,12 @@ class DurababbleBidiDispatcherTest < DurababbleTestCase
     object_class = Class.new(Durababble::DurableObject) do
       object_type "bidi_guarded"
       expose_bidi :converse
-      define_method(:converse) { |channel| nil }
+      define_method(:converse) { |_channel| nil }
       expose_stream :ticks
       def ticks(&block) = nil
 
       # A plain public method that is NOT registered with expose_bidi.
-      def secret(channel) = channel.send(:leaked)
+      def secret(channel) = channel.emit(:leaked)
     end
 
     # Plain public method is not callable as a bidi.
@@ -360,7 +358,7 @@ class DurababbleBidiDispatcherTest < DurababbleTestCase
       expose_bidi :converse
       define_method(:converse) do |channel|
         msg = channel.receive
-        channel.send("got:#{msg}")
+        channel.emit("got:#{msg}")
       end
     end
     store = FakeStreamStore.new
@@ -394,7 +392,7 @@ class DurababbleBidiDispatcherTest < DurababbleTestCase
     object_class = Class.new(Durababble::DurableObject) do
       object_type "bidi_evicted"
       expose_bidi :idle
-      define_method(:idle) { |channel| nil } # no send/receive
+      define_method(:idle) { |_channel| nil } # no emit/receive
     end
     store = FakeStreamStore.new
     host = Durababble::ObjectStreamHost.new(store:, worker_id: "host-worker", node_id: "host-worker", lease_seconds: 30, renew_interval: 1.0, objects: [object_class])
@@ -431,14 +429,14 @@ class DurababbleBidiDispatcherTest < DurababbleTestCase
     host&.stop!
   end
 
-  test "raises StaleLease when ownership is lost after the final send" do
+  test "raises StaleLease when ownership is lost after the final emit" do
     captured_entries = []
     object_class = Class.new(Durababble::DurableObject) do
       const_set(:ENTRIES, captured_entries)
       object_type "bidi_final_send_stale"
       expose_bidi :once
       define_method(:once) do |channel|
-        channel.send("only")
+        channel.emit("only")
         self.class::ENTRIES.first.lost = true
       end
     end
@@ -471,21 +469,21 @@ class DurababbleBidiDispatcherTest < DurababbleTestCase
     assert_raises(Durababble::WorkflowRpc::StaleLease) do
       dispatcher_with_host.call(request:, args: empty_args, channel:)
     end
-    # The one send landed before the lease moved.
+    # The one emit landed before the lease moved.
     assert_equal(["only"], channel.sent)
   ensure
     host&.stop!
   end
 
-  test "BidiLeaseChannel raises StaleLease on send when entry.lost flips" do
+  test "BidiLeaseChannel raises StaleLease on emit when entry.lost flips" do
     entry = Durababble::ObjectStreamHost::Entry.new(refcount: 1, lost: false)
     inner = CapturingChannel.new
     leased = Durababble::BidiDispatcher::BidiLeaseChannel.new(inner, entry:)
 
-    leased.send("ok")
+    leased.emit("ok")
     entry.lost = true
 
-    assert_raises(Durababble::WorkflowRpc::StaleLease) { leased.send("late") }
+    assert_raises(Durababble::WorkflowRpc::StaleLease) { leased.emit("late") }
     assert_equal(["ok"], inner.sent)
     assert leased.cancelled?
   end
@@ -530,7 +528,7 @@ class DurababbleBidiDispatcherTest < DurababbleTestCase
       object_type "bidi_query_ctx"
       expose_bidi :touch
       define_method(:touch) do |channel|
-        channel.send(current_state) # read path works
+        channel.emit(current_state) # read path works
         update_state("nope")        # mutation guard fires
       end
     end
