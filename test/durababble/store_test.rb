@@ -142,7 +142,7 @@ class DurababbleStoreTest < DurababbleTestCase
     refute(Durababble.const_defined?(const_name, false))
     store.close
   ensure
-    owner&.connection_pool&.disconnect!
+    owner&.connection_pool&.disconnect! rescue nil
     Durababble.send(:remove_const, const_name) if const_name && Durababble.const_defined?(const_name, false)
   end
 
