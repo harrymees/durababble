@@ -215,7 +215,8 @@ module Durababble
           UNIQUE KEY #{quote_column_name(index_name("inbox", "idempotency_hash_unique"))} (idempotency_hash),
           INDEX #{quote_column_name(index_name("inbox", "target_status_sequence"))} (target_kind, target_type, target_id, status, sequence),
           INDEX #{quote_column_name(index_name("inbox", "ready"))} (status, ready_at, created_at),
-          INDEX #{quote_column_name(index_name("inbox", "worker_lease"))} (status, locked_by)
+          INDEX #{quote_column_name(index_name("inbox", "worker_lease"))} (status, locked_by),
+          INDEX #{quote_column_name(index_name("inbox", "expired_lease"))} (status, locked_until)
         )
       SQL
       execute(<<~SQL)

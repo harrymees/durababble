@@ -537,7 +537,7 @@ ON DUPLICATE KEY UPDATE
   updated_at = IF(worker_pool = VALUES(worker_pool), NOW(6), updated_at)
 
 -- mysql_steal_expired_inbox_leases
-UPDATE `durababble_mysql_snapshot_inbox`
+UPDATE `durababble_mysql_snapshot_inbox` FORCE INDEX (durababble_mysql_snapshot_inbox_expired_lease_idx)
 SET status = 'pending', locked_by = NULL, locked_until = NULL, updated_at = NOW(6)
 WHERE status = 'running' AND locked_until < ?
 
