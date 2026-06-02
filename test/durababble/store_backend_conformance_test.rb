@@ -1156,6 +1156,17 @@ class DurababbleStoreBackendConformanceTest < DurababbleTestCase
           )
         end
 
+        assert_raises(KeyError) do
+          store.enqueue_workflow_command(
+            workflow_id: "missing-workflow",
+            workflow_name: "approval",
+            method_name: "approve",
+            payload: { "method" => "approve", "args" => [], "kwargs" => { reason: "missing" } },
+            idempotency_key: "approve:missing",
+          )
+        end
+        assert_empty store.inbox_messages_for(target_kind: "workflow", target_type: "approval", target_id: "missing-workflow")
+
         store.complete_workflow(workflow_id, result: { "done" => true })
         assert_raises_matching(Durababble::Error, /terminal/) do
           store.enqueue_workflow_command(

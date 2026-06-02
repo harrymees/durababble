@@ -12,6 +12,12 @@ ALLOY_SHA256="${ALLOY_SHA256:-}"
 ALLOY_SOLVER="${ALLOY_SOLVER:-glucose}"
 ALLOY_OUTPUT_TYPE="${ALLOY_OUTPUT_TYPE:-none}"
 ALLOY_COMMAND="${ALLOY_COMMAND:-}"
+ALLOY_JOBS="${ALLOY_JOBS:-2}"
+
+if [[ ! "$ALLOY_JOBS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Invalid ALLOY_JOBS: expected a positive integer, got '$ALLOY_JOBS'" >&2
+  exit 1
+fi
 
 if [[ -z "$ALLOY_SHA256" && "$ALLOY_VERSION" == "$DEFAULT_ALLOY_VERSION" ]]; then
   ALLOY_SHA256="$DEFAULT_ALLOY_SHA256"
@@ -99,15 +105,102 @@ else
   fi
 fi
 
-for model in "${models[@]}"; do
-  echo "Verifying $model"
-  if [[ -n "$ALLOY_COMMAND" ]]; then
-    "${alloy[@]}" exec -f -s "$ALLOY_SOLVER" -t "$ALLOY_OUTPUT_TYPE" -c "$ALLOY_COMMAND" -o "$ALLOY_OUTPUT_DIR" "$model"
-  else
-    "${alloy[@]}" exec -f -s "$ALLOY_SOLVER" -t "$ALLOY_OUTPUT_TYPE" -o "$ALLOY_OUTPUT_DIR" "$model"
+alloy_commands_for() {
+  awk '/^(run|check)[[:space:]]+[[:alpha:]_][[:alnum:]_]*/ { print $2 }' "$1"
+}
+
+safe_path_component() {
+  printf "%s" "$1" | tr -c '[:alnum:]_.-' '_'
+}
+
+verify_receipt() {
+  local receipt="$1"
+  local model="$2"
+  local command="$3"
+
+  if [[ ! -f "$receipt" ]]; then
+    echo "Missing Alloy receipt for $command in $model" >&2
+    return 1
   fi
-  if grep -q '"expects":-1' "$ALLOY_OUTPUT_DIR/receipt.json"; then
+
+  if grep -q '"expects":-1' "$receipt"; then
     echo "All Alloy commands in $model must declare an expect result" >&2
-    exit 1
+    echo "Command missing expect result: $command" >&2
+    return 1
   fi
+}
+
+run_alloy_command() {
+  local model="$1"
+  local command="$2"
+  local output_dir="$3"
+
+  mkdir -p "$output_dir"
+  echo "  $command"
+  "${alloy[@]}" exec -f -s "$ALLOY_SOLVER" -t "$ALLOY_OUTPUT_TYPE" -c "$command" -o "$output_dir" "$model"
+  verify_receipt "$output_dir/receipt.json" "$model" "$command"
+}
+
+wait_for_alloy_slot() {
+  local failure_ref="$1"
+
+  while [[ "$(jobs -pr | wc -l | tr -d ' ')" -ge "$ALLOY_JOBS" ]]; do
+    if ! wait -n; then
+      printf -v "$failure_ref" "%s" "1"
+    fi
+  done
+}
+
+wait_for_alloy_jobs() {
+  local failure_ref="$1"
+
+  while [[ "$(jobs -pr | wc -l | tr -d ' ')" -gt 0 ]]; do
+    if ! wait -n; then
+      printf -v "$failure_ref" "%s" "1"
+    fi
+  done
+}
+
+run_alloy_commands_for_model() {
+  local model="$1"
+  local model_output
+  local command
+  local safe_model
+  local safe_command
+  local index=0
+  local failed=0
+  local commands=()
+
+  mapfile -t commands < <(alloy_commands_for "$model")
+  if [[ ${#commands[@]} -eq 0 ]]; then
+    echo "No Alloy commands found in $model" >&2
+    return 1
+  fi
+
+  safe_model="$(safe_path_component "$model")"
+  model_output="$ALLOY_OUTPUT_DIR/$safe_model"
+  rm -rf "$model_output"
+  mkdir -p "$model_output"
+
+  echo "Verifying $model (${#commands[@]} commands, $ALLOY_JOBS parallel jobs)"
+  for command in "${commands[@]}"; do
+    wait_for_alloy_slot failed
+    index=$((index + 1))
+    safe_command="$(safe_path_component "$command")"
+    run_alloy_command "$model" "$command" "$model_output/$index-$safe_command" &
+  done
+
+  wait_for_alloy_jobs failed
+  [[ "$failed" -eq 0 ]]
+}
+
+for model in "${models[@]}"; do
+  if [[ -n "$ALLOY_COMMAND" ]]; then
+    echo "Verifying $model"
+    "${alloy[@]}" exec -f -s "$ALLOY_SOLVER" -t "$ALLOY_OUTPUT_TYPE" -c "$ALLOY_COMMAND" -o "$ALLOY_OUTPUT_DIR" "$model"
+    verify_receipt "$ALLOY_OUTPUT_DIR/receipt.json" "$model" "$ALLOY_COMMAND"
+    continue
+  fi
+
+  run_alloy_commands_for_model "$model"
 done

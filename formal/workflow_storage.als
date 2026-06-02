@@ -265,6 +265,15 @@ pred workflowInboxLeaseHeld[cmd: InboxCommand, worker: Worker, t: Time] {
   or liveWorkflowLease[cmd.command_target.target_workflow, worker, t]
 }
 
+pred inboxTargetAcceptsCommand[target: InboxTarget, t: Time] {
+  target.target_kind = ObjectInbox
+  or (
+    target.target_kind = WorkflowInbox
+    and some workflowStatus[target.target_workflow, t]
+    and not terminalWorkflow[target.target_workflow, t]
+  )
+}
+
 pred workflowSame[w: Workflow, t: Time, tnext: Time] {
   workflowStatus[w, tnext] = workflowStatus[w, t]
   workflowNextRun[w, tnext] = workflowNextRun[w, t]
@@ -1046,7 +1055,11 @@ pred ackOutbox[o: OutboxMessage, worker: Worker, t: Time, tnext: Time] {
 pred enqueueInboxCommand[cmd: InboxCommand, t: Time, tnext: Time] {
   -- [DURABABBLE-OBJ-1] Inbox commands for workflow and object targets serialize by target identity.
   no commandStatus[cmd, t]
-  cmd.command_target.target_kind = WorkflowInbox implies not terminalWorkflow[cmd.command_target.target_workflow, t]
+  -- [DURABABBLE-WF-1] Workflow inbox rows can only be created for an
+  -- existing, non-terminal workflow row. A missing workflow is not terminal,
+  -- so checking only terminalWorkflow would let the model buffer messages for
+  -- targets the real store rejects before writing an inbox row.
+  inboxTargetAcceptsCommand[cmd.command_target, t]
   commandStatus[cmd, tnext] = CommandPending
   activationStatus[cmd.command_target, t] = ActivationRunning implies targetActivationSame[cmd.command_target, t, tnext]
   activationStatus[cmd.command_target, t] != ActivationRunning implies {
@@ -1381,6 +1394,12 @@ assert durableInboxCommandSerializationHolds {
 assert inboxClaimsRequireExistingRows {
   all cmd: InboxCommand, worker: Worker, t: Time - last |
     no commandStatus[cmd, t] implies not claimInboxCommand[cmd, worker, t, t.next]
+}
+
+assert workflowInboxCommandsRequireExistingWorkflowRows {
+  all cmd: InboxCommand, t: Time |
+    cmd.command_target.target_kind = WorkflowInbox and some commandStatus[cmd, t] implies
+      some workflowStatus[cmd.command_target.target_workflow, t]
 }
 
 /**
@@ -2040,31 +2059,31 @@ pred exampleInboxCommandDeadLettersAndStopsActivation {
   }
 }
 
-run exampleWorkflowCompletes for 8 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 6 Time expect 1
-run exampleCompletionCleansDeferredWait for 9 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 Wait, 1 WorkflowCommand, 1 CommandShape, 1 DurableCommit, 7 Time expect 1
-run exampleLeaseStealAndReplay for 10 but exactly 1 Workflow, 2 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 8 Time expect 1
-run exampleWaitWake for 10 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 Wait, 1 WaitTrigger, 1 WorkflowCommand, 1 CommandShape, 14 CommandHistoryRow, 8 Time expect 1
-run exampleDirectWaitWake for 9 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 Wait, 1 WaitTrigger, 1 WorkflowCommand, 1 CommandShape, 6 Time expect 1
+run exampleWorkflowCompletes for 8 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 6 Time expect 1
+run exampleCompletionCleansDeferredWait for 9 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 Wait, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 1 DurableCommit, 7 Time expect 1
+run exampleLeaseStealAndReplay for 10 but exactly 1 Workflow, 2 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 8 Time expect 1
+run exampleWaitWake for 10 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 Wait, 1 WaitTrigger, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 14 CommandHistoryRow, 8 Time expect 1
+run exampleDirectWaitWake for 9 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 Wait, 1 WaitTrigger, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 6 Time expect 1
 run exampleWaitAllowsSiblingCompletionBeforeSuspension for 7 but exactly 1 Workflow, exactly 1 Worker, exactly 2 Step, exactly 2 Attempt, exactly 1 Wait, 0 WaitTrigger, exactly 2 WorkflowCommand, exactly 2 CommandShape, exactly 8 WorkflowRow, exactly 11 StepRow, exactly 7 AttemptRow, exactly 7 LeaseRow, exactly 2 WaitRow, exactly 21 CommandHistoryRow, exactly 1 DurableCommit, 0 WakeEvent, 0 Fence, 0 FenceToken, 0 OutboxMessage, 0 InboxTarget, 0 InboxCommand, 0 OutboxAck, 0 FenceRow, 0 OutboxRow, 0 CommandRow, 0 TargetActivationRow, 9 Time expect 1
-run exampleRetryBackoff for 8 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, exactly 9 CommandHistoryRow, 7 Time expect 1
+run exampleRetryBackoff for 8 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, exactly 9 CommandHistoryRow, 7 Time expect 1
 run exampleRetryThenCompletesWithFailedAttemptHistory for 6 but exactly 1 Workflow, exactly 1 Worker, exactly 1 Step, exactly 2 Attempt, exactly 1 WorkflowCommand, exactly 1 CommandShape, exactly 9 WorkflowRow, exactly 7 StepRow, exactly 8 AttemptRow, exactly 6 LeaseRow, exactly 21 CommandHistoryRow, exactly 1 DurableCommit, 0 Wait, 0 WaitTrigger, 0 Fence, 0 FenceToken, 0 OutboxMessage, 0 InboxTarget, 0 InboxCommand, 0 WakeEvent, 0 OutboxAck, 0 WaitRow, 0 FenceRow, 0 OutboxRow, 0 CommandRow, 0 TargetActivationRow, 10 Time expect 1
-run exampleStepFailureReplaysAsTerminalHistory for 8 but exactly 1 Workflow, exactly 1 Worker, exactly 1 Step, exactly 1 Attempt, exactly 1 WorkflowCommand, exactly 1 CommandShape, 6 Time expect 1
-run exampleCancellationCompletesAfterCleanup for 9 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 8 Time expect 1
-run exampleWaitingCancellationCancelsWait for 10 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 Wait, 1 WorkflowCommand, 1 CommandShape, exactly 12 CommandHistoryRow, 8 Time expect 1
-run exampleTerminalCancellationCleansPendingWait for 10 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 Wait, 1 WorkflowCommand, 1 CommandShape, exactly 9 CommandHistoryRow, 7 Time expect 1
-run exampleRunningStepCancellationRecordsHistory for 8 but exactly 1 Workflow, exactly 1 Worker, exactly 1 Step, exactly 1 Attempt, exactly 1 WorkflowCommand, exactly 1 CommandShape, 7 Time expect 1
-run exampleBackoffCancellationClearsDue for 9 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 1
-run exampleRunningCancellationMetadataReleasedToCanceling for 7 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 5 Time expect 1
-run exampleTerminationCleansWaitingWorkflow for 9 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 Wait, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 1
-run exampleExpiredRunningWorkflowReclaimedDirectly for 8 but exactly 1 Workflow, 2 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 6 Time expect 1
-run exampleStepStart for 6 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 5 Time expect 1
-run exampleStepStartSupersedesRunningAttempt for 8 but exactly 1 Workflow, 2 Worker, 1 Step, 2 Attempt, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 1
-run exampleParallelCommandSchedules for 8 but exactly 1 Workflow, 1 Worker, 2 Step, 2 WorkflowCommand, 2 CommandShape, 6 Time expect 1
-run exampleFenceOutbox for 9 but exactly 1 Workflow, 1 Worker, 1 FenceToken, 1 Fence, 1 OutboxMessage, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 1
-run exampleAbandonedFenceRemainsRunningAfterCrashReplay for 8 but exactly 1 Workflow, 1 Worker, exactly 1 Step, 2 FenceToken, 1 Fence, 1 WorkflowCommand, 1 CommandShape, 0 DurableCommit, 5 Time expect 1
-run exampleFenceFailureReplaysError for 8 but exactly 1 Workflow, 1 Worker, exactly 1 Step, 2 FenceToken, 1 Fence, 1 WorkflowCommand, 1 CommandShape, 0 DurableCommit, 5 Time expect 1
-run exampleOutboxExpiryReclaimAndAck for 10 but exactly 1 Workflow, 2 Worker, 1 OutboxMessage, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 1
-run exampleScheduledCommandReplayBeforeStepStart for 9 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 6 Time expect 1
+run exampleStepFailureReplaysAsTerminalHistory for 8 but exactly 1 Workflow, exactly 1 Worker, exactly 1 Step, exactly 1 Attempt, exactly 1 WorkflowCommand, exactly 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 6 Time expect 1
+run exampleCancellationCompletesAfterCleanup for 9 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 8 Time expect 1
+run exampleWaitingCancellationCancelsWait for 10 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 Wait, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, exactly 12 CommandHistoryRow, 8 Time expect 1
+run exampleTerminalCancellationCleansPendingWait for 10 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 Wait, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, exactly 9 CommandHistoryRow, 7 Time expect 1
+run exampleRunningStepCancellationRecordsHistory for 8 but exactly 1 Workflow, exactly 1 Worker, exactly 1 Step, exactly 1 Attempt, exactly 1 WorkflowCommand, exactly 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 1
+run exampleBackoffCancellationClearsDue for 9 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 1
+run exampleRunningCancellationMetadataReleasedToCanceling for 7 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 5 Time expect 1
+run exampleTerminationCleansWaitingWorkflow for 9 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 Wait, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 1
+run exampleExpiredRunningWorkflowReclaimedDirectly for 8 but exactly 1 Workflow, 2 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 6 Time expect 1
+run exampleStepStart for 6 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 5 Time expect 1
+run exampleStepStartSupersedesRunningAttempt for 8 but exactly 1 Workflow, 2 Worker, 1 Step, 2 Attempt, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 1
+run exampleParallelCommandSchedules for 8 but exactly 1 Workflow, 1 Worker, 2 Step, 2 WorkflowCommand, 2 CommandShape, 0 InboxTarget, 0 InboxCommand, 6 Time expect 1
+run exampleFenceOutbox for 9 but exactly 1 Workflow, 1 Worker, 1 FenceToken, 1 Fence, 1 OutboxMessage, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 1
+run exampleAbandonedFenceRemainsRunningAfterCrashReplay for 8 but exactly 1 Workflow, 1 Worker, exactly 1 Step, 2 FenceToken, 1 Fence, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 0 DurableCommit, 5 Time expect 1
+run exampleFenceFailureReplaysError for 8 but exactly 1 Workflow, 1 Worker, exactly 1 Step, 2 FenceToken, 1 Fence, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 0 DurableCommit, 5 Time expect 1
+run exampleOutboxExpiryReclaimAndAck for 10 but exactly 1 Workflow, 2 Worker, 1 OutboxMessage, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 1
+run exampleScheduledCommandReplayBeforeStepStart for 9 but exactly 1 Workflow, 1 Worker, 1 Step, 1 Attempt, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 6 Time expect 1
 run exampleTerminalCommandHistoryCanResolveOutOfScheduleOrder for 4 but exactly 1 Workflow, exactly 1 Worker, exactly 2 Step, exactly 2 Attempt, exactly 2 WorkflowCommand, exactly 2 CommandShape, exactly 8 WorkflowRow, exactly 11 StepRow, exactly 7 AttemptRow, exactly 7 LeaseRow, exactly 21 CommandHistoryRow, exactly 2 DurableCommit, 0 Wait, 0 WaitTrigger, 0 Fence, 0 FenceToken, 0 OutboxMessage, 0 InboxTarget, 0 InboxCommand, 0 WakeEvent, 0 OutboxAck, 0 WaitRow, 0 FenceRow, 0 OutboxRow, 0 CommandRow, 0 TargetActivationRow, 9 Time expect 1
 run exampleInboxCommandEnqueues for 5 but exactly 1 InboxTarget, 1 InboxCommand, exactly 1 Workflow, exactly 1 Step, 1 WorkflowCommand, 1 CommandShape, 0 DurableCommit, 3 Time expect 1
 run exampleTargetActivationClaims for 6 but exactly 1 InboxTarget, 1 InboxCommand, 1 Worker, exactly 1 Workflow, exactly 1 Step, 1 WorkflowCommand, 1 CommandShape, 0 DurableCommit, 4 Time expect 1
@@ -2077,24 +2096,25 @@ run exampleInboxCommandFailureRearmsActivation for 7 but exactly 1 InboxTarget, 
 run exampleTargetActivationExpiresAndReclaims for 7 but exactly 1 InboxTarget, 1 InboxCommand, 2 Worker, exactly 1 Workflow, exactly 1 Step, 1 WorkflowCommand, 1 CommandShape, 0 DurableCommit, 6 Time expect 1
 run exampleInboxCommandDeadLettersAndStopsActivation for 10 but exactly 1 InboxTarget, 2 InboxCommand, 13 CommandRow, 1 Worker, exactly 1 Workflow, exactly 1 Step, 1 WorkflowCommand, 1 CommandShape, 0 DurableCommit, 8 Time expect 1
 run exampleWorkflowInboxActivatesWaitingWorkflow for 16 but exactly 1 InboxTarget, exactly 1 InboxCommand, exactly 1 Worker, exactly 1 Workflow, exactly 1 Step, 1 Attempt, 0 AttemptRow, exactly 1 Wait, exactly 1 WorkflowCommand, exactly 1 CommandShape, 1 WaitTrigger, 0 WakeEvent, 1 DurableCommit, 16 CommandHistoryRow, 11 Time expect 1
-run exampleLiveLeaseBlocksCompetingClaim for 4 but exactly 1 Workflow, exactly 2 Worker, 4 Time expect 1
-run exampleStaleOwnerCannotCommitStep for 8 but exactly 1 Workflow, exactly 2 Worker, exactly 1 Step, exactly 1 Attempt, exactly 1 WorkflowCommand, exactly 1 CommandShape, 12 CommandHistoryRow, 8 Time expect 1
-run exampleBackedOffWorkflowEventuallyRuns for 9 but exactly 1 Workflow, exactly 1 Worker, exactly 1 Step, exactly 1 Attempt, exactly 1 WorkflowCommand, exactly 1 CommandShape, 16 CommandHistoryRow, 9 Time expect 1
+run exampleLiveLeaseBlocksCompetingClaim for 4 but exactly 1 Workflow, exactly 2 Worker, 0 InboxTarget, 0 InboxCommand, 4 Time expect 1
+run exampleStaleOwnerCannotCommitStep for 8 but exactly 1 Workflow, exactly 2 Worker, exactly 1 Step, exactly 1 Attempt, exactly 1 WorkflowCommand, exactly 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 12 CommandHistoryRow, 8 Time expect 1
+run exampleBackedOffWorkflowEventuallyRuns for 9 but exactly 1 Workflow, exactly 1 Worker, exactly 1 Step, exactly 1 Attempt, exactly 1 WorkflowCommand, exactly 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 16 CommandHistoryRow, 9 Time expect 1
 
-check atMostOneLiveOwner for 4 but 2 Workflow, 3 Worker, 3 Step, 4 Attempt, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 0
-check terminalStatesDoNotMutate for 4 but 2 Workflow, 3 Worker, 3 Step, 4 Attempt, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 0
-check terminalWorkflowsHaveNoIncompleteWork for 4 but 2 Workflow, 3 Worker, 3 Step, 4 Attempt, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 0
-check completedStepsAreNotReexecuted for 4 but 2 Workflow, 3 Worker, 3 Step, 4 Attempt, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 0
-check scheduledCommandHistoryIsReplayStable for 4 but 2 Workflow, 2 Worker, 3 Step, 3 WorkflowCommand, 3 CommandShape, 6 Time expect 0
-check terminalCommandHistoryUsesLatestReplayEvent for 4 but 1 Workflow, 2 Worker, 2 Step, 2 Attempt, 2 Wait, 2 WaitTrigger, 2 WorkflowCommand, 2 CommandShape, 7 Time expect 0
-check commandHistoryFollowsRuntimeLifecycle for 4 but 1 Workflow, 2 Worker, 2 Step, 2 Attempt, 2 Wait, 2 WaitTrigger, 2 WorkflowCommand, 2 CommandShape, 7 Time expect 0
-check incompleteStepsRetrySafely for 4 but 2 Workflow, 3 Worker, 3 Step, 4 Attempt, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 0
-check retryBackoffPreventsEarlyClaim for 4 but 2 Workflow, 3 Worker, 3 Step, 4 Attempt, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 0
-check waitsWakeOnce for 4 but 2 Workflow, 2 Worker, 2 Step, 3 Attempt, 3 Wait, 2 WaitTrigger, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 0
-check staleOwnersCannotCommit for 4 but 2 Workflow, 3 Worker, 3 Step, 4 Attempt, 1 WorkflowCommand, 1 CommandShape, 8 Time expect 0
-check idempotencyFencesPreventDuplicateSideEffects for 4 but 2 Workflow, 2 Worker, 2 Fence, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 0
-check staleFenceTokensCannotFinish for 4 but 2 Workflow, 2 Worker, 2 FenceToken, 2 Fence, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 0
-check outboxAckLeaseBehaviorIsSafe for 4 but 2 Workflow, 2 Worker, 3 OutboxMessage, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 0
+check atMostOneLiveOwner for 4 but 2 Workflow, 3 Worker, 3 Step, 4 Attempt, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 0
+check terminalStatesDoNotMutate for 4 but 2 Workflow, 3 Worker, 3 Step, 4 Attempt, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 0
+check terminalWorkflowsHaveNoIncompleteWork for 4 but 2 Workflow, 3 Worker, 3 Step, 4 Attempt, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 0
+check completedStepsAreNotReexecuted for 4 but 2 Workflow, 3 Worker, 3 Step, 4 Attempt, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 0
+check scheduledCommandHistoryIsReplayStable for 4 but 2 Workflow, 2 Worker, 3 Step, 3 WorkflowCommand, 3 CommandShape, 0 InboxTarget, 0 InboxCommand, 6 Time expect 0
+check terminalCommandHistoryUsesLatestReplayEvent for 4 but 1 Workflow, 2 Worker, 2 Step, 2 Attempt, 2 Wait, 2 WaitTrigger, 2 WorkflowCommand, 2 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 0
+check commandHistoryFollowsRuntimeLifecycle for 4 but 1 Workflow, 2 Worker, 2 Step, 2 Attempt, 2 Wait, 2 WaitTrigger, 2 WorkflowCommand, 2 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 0
+check incompleteStepsRetrySafely for 4 but 2 Workflow, 3 Worker, 3 Step, 4 Attempt, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 0
+check retryBackoffPreventsEarlyClaim for 4 but 2 Workflow, 3 Worker, 3 Step, 4 Attempt, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 0
+check waitsWakeOnce for 4 but 2 Workflow, 2 Worker, 2 Step, 3 Attempt, 3 Wait, 2 WaitTrigger, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 0
+check staleOwnersCannotCommit for 4 but 2 Workflow, 3 Worker, 3 Step, 4 Attempt, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 8 Time expect 0
+check idempotencyFencesPreventDuplicateSideEffects for 4 but 2 Workflow, 2 Worker, 2 Fence, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 0
+check staleFenceTokensCannotFinish for 4 but 2 Workflow, 2 Worker, 2 FenceToken, 2 Fence, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 0
+check outboxAckLeaseBehaviorIsSafe for 4 but 2 Workflow, 2 Worker, 3 OutboxMessage, 1 WorkflowCommand, 1 CommandShape, 0 InboxTarget, 0 InboxCommand, 7 Time expect 0
 check durableInboxCommandSerializationHolds for 4 but 2 InboxTarget, 4 InboxCommand, 3 Worker, 1 WorkflowCommand, 1 CommandShape, 6 Time expect 0
 check inboxClaimsRequireExistingRows for 4 but 2 InboxTarget, 4 InboxCommand, 3 Worker, 1 WorkflowCommand, 1 CommandShape, 6 Time expect 0
+check workflowInboxCommandsRequireExistingWorkflowRows for 4 but 2 Workflow, 2 InboxTarget, 4 InboxCommand, 3 Worker, 1 WorkflowCommand, 1 CommandShape, 6 Time expect 0
 check workflowInboxCommandCommitsNeedWorkflowLease for 4 but 2 Workflow, 2 InboxTarget, 4 InboxCommand, 3 Worker, 1 WorkflowCommand, 1 CommandShape, 7 Time expect 0
