@@ -605,15 +605,12 @@ module Durababble
           parent_object_worker_id:,
           colocate:,
         )
-        colocated_owner_object_type = nil
-        colocated_owner_object_id = nil
-        if colocate
-          colocated_owner_object_type, colocated_owner_object_id = resolve_colocated_owner(
-            parent_object_type:,
-            parent_object_id:,
-            parent_row: parent,
-          )
-        end
+        colocated_owner_object_type, colocated_owner_object_id = resolve_owner_for_colocate(
+          colocate:,
+          parent_object_type:,
+          parent_object_id:,
+          parent_row: parent,
+        )
         begin
           transaction do
             insert_child_workflow_without_transaction(
@@ -638,7 +635,12 @@ module Durababble
             raise WorkflowAlreadyExists, "workflow #{child_workflow_id} already exists"
           end
 
-          next child_workflow_row(decode_row(existing))
+          decoded = decode_row(existing)
+          unless decoded["colocated_owner_object_type"].to_s == colocated_owner_object_type.to_s && decoded["colocated_owner_object_id"].to_s == colocated_owner_object_id.to_s
+            raise IdempotencyKeyConflict, "child workflow #{child_workflow_id} already exists with a different colocation owner"
+          end
+
+          next child_workflow_row(decoded)
         end
         created = child_workflow_by_child_id_for_update(child_workflow_id)
         raise KeyError, "child workflow not found after insert: #{child_workflow_id}" unless created
@@ -657,7 +659,7 @@ module Durababble
     # on re-run: the deterministic child id is the PK, so a retried command
     # re-stamps the same owner (a no-op) while a different owner colocating the
     # same id is a conflict. Returns a descriptor for the child object.
-    #: (parent_object_type: String, parent_object_id: String, parent_object_command_id: String, parent_object_worker_id: String, child_object_type: String, child_object_id: String, worker_pool: String, ?colocate: bool) -> Hash[String, Object?]
+    #: (parent_object_type: String, parent_object_id: String, parent_object_command_id: String, parent_object_worker_id: String, child_object_type: String, child_object_id: String, worker_pool: String, ?colocate: bool | String) -> Hash[String, Object?]
     def start_child_object(parent_object_type:, parent_object_id:, parent_object_command_id:, parent_object_worker_id:, child_object_type:, child_object_id:, worker_pool:, colocate: true)
       result = transaction do
         parent = fence_child_workflow_origin!(
@@ -670,15 +672,12 @@ module Durababble
           parent_object_worker_id:,
           colocate:,
         )
-        owner_type = nil
-        owner_id = nil
-        if colocate
-          owner_type, owner_id = resolve_colocated_owner(
-            parent_object_type:,
-            parent_object_id:,
-            parent_row: parent,
-          )
-        end
+        owner_type, owner_id = resolve_owner_for_colocate(
+          colocate:,
+          parent_object_type:,
+          parent_object_id:,
+          parent_row: parent,
+        )
         insert_child_object_without_transaction(
           worker_pool:,
           object_type: child_object_type,
@@ -955,7 +954,7 @@ module Durababble
     # non-colocated object-origin starts keep paying for exactly the command-lease
     # fence. Colocation is object-parent-only: workflow-origin colocation is
     # rejected here.
-    #: (origin_kind: String, parent_workflow_id: String?, parent_worker_id: String?, parent_object_type: String?, parent_object_id: String?, parent_object_command_id: String?, parent_object_worker_id: String?, ?colocate: bool) -> Hash[String, Object?]?
+    #: (origin_kind: String, parent_workflow_id: String?, parent_worker_id: String?, parent_object_type: String?, parent_object_id: String?, parent_object_command_id: String?, parent_object_worker_id: String?, ?colocate: bool | String) -> Hash[String, Object?]?
     def fence_child_workflow_origin!(origin_kind:, parent_workflow_id:, parent_worker_id:, parent_object_type:, parent_object_id:, parent_object_command_id:, parent_object_worker_id:, colocate: false)
       case origin_kind
       when "workflow"
@@ -975,28 +974,54 @@ module Durababble
         matches_target = command && command.fetch("target_kind", nil) == "object" && command.fetch("target_type", nil) == parent_object_type && command.fetch("target_id", nil) == parent_object_id
         raise LeaseConflict, "object command #{parent_object_command_id} lease expired or moved before child start" unless matches_target
 
-        colocate ? lock_owned_object_for_update(object_type: parent_object_type.to_s, object_id: parent_object_id.to_s, worker_id: parent_object_worker_id) : nil
+        # colocate: true binds to the calling object itself, so we lock its own row
+        # (worker-guarded) to read the flattened owner. A String names a sibling
+        # owner the caller does not hold, so we don't self-lock here — the named
+        # owner row is read separately by resolve_owner_for_colocate.
+        colocate == true ? lock_owned_object_for_update(object_type: parent_object_type.to_s, object_id: parent_object_id.to_s, worker_id: parent_object_worker_id) : nil
       else
         raise ArgumentError, "unknown child workflow origin kind: #{origin_kind.inspect}"
       end
     end
 
-    # Flattens the colocation owner for a colocated child start. The only input
-    # that matters is the locked parent object row: if the parent is itself a
-    # colocated child (its own owner columns are set) the child inherits that root
-    # owner, otherwise the parent object itself becomes the owner. Every colocated
-    # child therefore points directly at the root object, so the claim gate never
-    # resolves a chain. Returns [owner_type, owner_id], or [nil, nil] when there is
-    # nothing to colocate against. Runs inside the child-start transaction.
-    #: (parent_object_type: String?, parent_object_id: String?, parent_row: Hash[String, Object?]?) -> [String?, String?]
-    def resolve_colocated_owner(parent_object_type:, parent_object_id:, parent_row:)
-      return [nil, nil] unless parent_object_type && parent_object_id
+    # Resolves the flattened colocation owner from a colocate: argument. false/nil
+    # is non-colocated ([nil, nil]); true colocates against the calling object
+    # (the locked parent row); a String names a sibling object of the same class
+    # as the parent, whose row is read here and which must already exist (a missing
+    # named owner is a caller error, not a silent no-op). In every case the result
+    # is flattened to the ROOT owner so the claim gate never resolves a chain.
+    # Runs inside the child-start transaction.
+    #: (colocate: bool | String, parent_object_type: String?, parent_object_id: String?, parent_row: Hash[String, Object?]?) -> [String?, String?]
+    def resolve_owner_for_colocate(colocate:, parent_object_type:, parent_object_id:, parent_row:)
+      case colocate
+      when false
+        [nil, nil]
+      when true
+        resolve_colocated_owner(base_owner_type: parent_object_type, base_owner_id: parent_object_id, base_owner_row: parent_row)
+      else
+        owner_id = colocate.to_s
+        owner_row = colocated_owner_object_row(object_type: parent_object_type.to_s, object_id: owner_id)
+        raise Durababble::Error, "cannot colocate with #{parent_object_type}/#{owner_id}: no durable object exists" unless owner_row
 
-      inherited_type = parent_row && parent_row["colocated_owner_object_type"]
-      inherited_id = parent_row && parent_row["colocated_owner_object_id"]
+        resolve_colocated_owner(base_owner_type: parent_object_type, base_owner_id: owner_id, base_owner_row: owner_row)
+      end
+    end
+
+    # Flattens the colocation owner for a colocated child start. If the base owner
+    # is itself a colocated child (its own owner columns are set) the child
+    # inherits that root owner, otherwise the base owner itself becomes the owner.
+    # Every colocated child therefore points directly at the root object, so the
+    # claim gate never resolves a chain. Returns [owner_type, owner_id], or
+    # [nil, nil] when there is nothing to colocate against.
+    #: (base_owner_type: String?, base_owner_id: String?, base_owner_row: Hash[String, Object?]?) -> [String?, String?]
+    def resolve_colocated_owner(base_owner_type:, base_owner_id:, base_owner_row:)
+      return [nil, nil] unless base_owner_type && base_owner_id
+
+      inherited_type = base_owner_row && base_owner_row["colocated_owner_object_type"]
+      inherited_id = base_owner_row && base_owner_row["colocated_owner_object_id"]
       return [inherited_type.to_s, inherited_id.to_s] if inherited_type && inherited_id
 
-      [parent_object_type.to_s, parent_object_id.to_s]
+      [base_owner_type.to_s, base_owner_id.to_s]
     end
 
     # Conditional acquire of the owner object's lease for a claim path. Succeeds
@@ -1536,6 +1561,16 @@ module Durababble
     #: (worker_pool: String, object_type: String, object_id: String, ?colocated_owner_object_type: String?, ?colocated_owner_object_id: String?) -> Object?
     def insert_child_object_without_transaction(worker_pool:, object_type:, object_id:, colocated_owner_object_type: nil, colocated_owner_object_id: nil)
       execute_store_query(:insert_child_object, [worker_pool, object_type, object_id, colocated_owner_object_type, colocated_owner_object_id])
+    end
+
+    # Raw owner-columns read for a durable object, or nil when no row exists. The
+    # underlying query selects only the two owner columns, so a present-but-
+    # uncolocated object returns a row with nil owner values while an absent object
+    # returns nothing — letting resolve_owner_for_colocate distinguish "exists but
+    # not colocated" from "does not exist" when validating a named colocate target.
+    #: (object_type: String, object_id: String) -> Hash[String, Object?]?
+    def colocated_owner_object_row(object_type:, object_id:)
+      execute_store_query(:object_colocated_owner, [object_type, object_id]).first
     end
 
     # Public read accessor: returns a child's persisted flattened owner, or

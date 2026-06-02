@@ -2370,6 +2370,153 @@ class DurababbleStoreBackendConformanceTest < DurababbleTestCase
       end
     end
 
+    test "an object-origin child workflow colocates with a named sibling object and gates on that owner's lease with #{backend.name}" do
+      with_durababble_store(backend, "colocation_named_workflow") do |store|
+        # A separate sibling object of the same class, materialized and leased by
+        # sib-holder. This is the named colocation target — NOT the caller.
+        store.claim_object_lease(worker_pool: "default", object_type: "counter", object_id: "sibling", worker_id: "sib-holder", lease_seconds: 300)
+
+        # The caller "abc" runs a command and colocates a child workflow with the
+        # named sibling rather than with itself.
+        store.claim_object_lease(worker_pool: "default", object_type: "counter", object_id: "abc", worker_id: "obj-a", lease_seconds: 300)
+        command_id = store.enqueue_object_command(object_type: "counter", object_id: "abc", method_name: "start_child", args: [], kwargs: {})
+        store.claim_object_command(command_id:, worker_id: "obj-a", lease_seconds: 30)
+
+        child = store.start_child_workflow(
+          origin_kind: "object",
+          parent_object_type: "counter",
+          parent_object_id: "abc",
+          parent_object_command_id: command_id,
+          parent_object_worker_id: "obj-a",
+          child_workflow_name: "child",
+          child_workflow_id: "named-colo-child",
+          input: {},
+          worker_pool: "default",
+          cancellation_policy: "abandon",
+          colocate: "sibling",
+        )
+
+        # The owner is the NAMED sibling, not the caller "abc".
+        assert_equal "counter", child.fetch("colocated_owner_object_type")
+        assert_equal "sibling", child.fetch("colocated_owner_object_id")
+
+        # sib-holder holds the sibling lease, so the caller's worker (obj-a) cannot
+        # claim the child even though it owns the caller object — the gate requires
+        # the NAMED owner's lease, which binds the child to the sibling's worker.
+        assert_nil store.claim_runnable_workflow(worker_id: "obj-a", lease_seconds: 30, workflow_names: ["child"])
+
+        # The worker holding the named owner claims it.
+        claimed = store.claim_runnable_workflow(worker_id: "sib-holder", lease_seconds: 30, workflow_names: ["child"])
+        assert_hash_includes claimed, "id" => "named-colo-child", "locked_by" => "sib-holder"
+      end
+    end
+
+    test "an object-origin child object colocates with a named sibling object and gates on that owner's lease with #{backend.name}" do
+      with_durababble_store(backend, "colocation_named_object") do |store|
+        store.claim_object_lease(worker_pool: "default", object_type: "counter", object_id: "sibling", worker_id: "sib-holder", lease_seconds: 300)
+        store.claim_object_lease(worker_pool: "default", object_type: "counter", object_id: "root", worker_id: "obj-a", lease_seconds: 300)
+        command_id = store.enqueue_object_command(object_type: "counter", object_id: "root", method_name: "start_child_object", args: [], kwargs: {})
+        store.claim_object_command(command_id:, worker_id: "obj-a", lease_seconds: 30)
+
+        child = store.start_child_object(
+          parent_object_type: "counter",
+          parent_object_id: "root",
+          parent_object_command_id: command_id,
+          parent_object_worker_id: "obj-a",
+          child_object_type: "counter",
+          child_object_id: "leaf",
+          worker_pool: "default",
+          colocate: "sibling",
+        )
+
+        # The child object's owner is the named sibling, not the caller "root".
+        assert_equal ["counter", "sibling"], store.object_colocated_owner(object_type: "counter", object_id: "leaf")
+        assert_equal ["counter", "sibling"], [child.fetch("colocated_owner_object_type"), child.fetch("colocated_owner_object_id")]
+
+        # sib-holder holds the named owner, so obj-a (which owns the caller, not the
+        # sibling) cannot lease the child; sib-holder can.
+        assert_nil store.claim_object_lease(worker_pool: "default", object_type: "counter", object_id: "leaf", worker_id: "obj-a", lease_seconds: 30)
+        assert_hash_includes(
+          store.claim_object_lease(worker_pool: "default", object_type: "counter", object_id: "leaf", worker_id: "sib-holder", lease_seconds: 30),
+          "object_id" => "leaf",
+          "worker_id" => "sib-holder",
+        )
+      end
+    end
+
+    test "colocating with a named sibling that is itself colocated flattens to the root owner with #{backend.name}" do
+      with_durababble_store(backend, "colocation_named_flatten") do |store|
+        # root is the colocation root; obj-a holds its lease and creates a colocated
+        # child object "mid" whose owner is root.
+        store.claim_object_lease(worker_pool: "default", object_type: "counter", object_id: "root", worker_id: "obj-a", lease_seconds: 300)
+        root_cmd = store.enqueue_object_command(object_type: "counter", object_id: "root", method_name: "start_mid", args: [], kwargs: {})
+        store.claim_object_command(command_id: root_cmd, worker_id: "obj-a", lease_seconds: 30)
+        store.start_child_object(
+          parent_object_type: "counter",
+          parent_object_id: "root",
+          parent_object_command_id: root_cmd,
+          parent_object_worker_id: "obj-a",
+          child_object_type: "counter",
+          child_object_id: "mid",
+          worker_pool: "default",
+          colocate: true,
+        )
+        assert_equal ["counter", "root"], store.object_colocated_owner(object_type: "counter", object_id: "mid")
+
+        # A different caller colocates a child workflow with the NAMED sibling "mid".
+        # Because mid is itself colocated (owner=root), the child flattens to root —
+        # naming an intermediate never produces a chain at the claim gate.
+        store.claim_object_lease(worker_pool: "default", object_type: "counter", object_id: "caller", worker_id: "obj-c", lease_seconds: 300)
+        caller_cmd = store.enqueue_object_command(object_type: "counter", object_id: "caller", method_name: "start_child", args: [], kwargs: {})
+        store.claim_object_command(command_id: caller_cmd, worker_id: "obj-c", lease_seconds: 30)
+        child = store.start_child_workflow(
+          origin_kind: "object",
+          parent_object_type: "counter",
+          parent_object_id: "caller",
+          parent_object_command_id: caller_cmd,
+          parent_object_worker_id: "obj-c",
+          child_workflow_name: "child",
+          child_workflow_id: "named-flat-child",
+          input: {},
+          worker_pool: "default",
+          cancellation_policy: "abandon",
+          colocate: "mid",
+        )
+        assert_equal "counter", child.fetch("colocated_owner_object_type")
+        assert_equal "root", child.fetch("colocated_owner_object_id")
+      end
+    end
+
+    test "colocating with a named owner that has no durable object row raises with #{backend.name}" do
+      with_durababble_store(backend, "colocation_named_missing") do |store|
+        store.claim_object_lease(worker_pool: "default", object_type: "counter", object_id: "abc", worker_id: "obj-a", lease_seconds: 300)
+        command_id = store.enqueue_object_command(object_type: "counter", object_id: "abc", method_name: "start_child", args: [], kwargs: {})
+        store.claim_object_command(command_id:, worker_id: "obj-a", lease_seconds: 30)
+
+        # "ghost" was never materialized, so there is no object to colocate against.
+        # The store refuses rather than silently anchoring the child to nothing.
+        error = assert_raises(Durababble::Error) do
+          store.start_child_workflow(
+            origin_kind: "object",
+            parent_object_type: "counter",
+            parent_object_id: "abc",
+            parent_object_command_id: command_id,
+            parent_object_worker_id: "obj-a",
+            child_workflow_name: "child",
+            child_workflow_id: "ghost-child",
+            input: {},
+            worker_pool: "default",
+            cancellation_policy: "abandon",
+            colocate: "ghost",
+          )
+        end
+        assert_match(/no durable object exists/, error.message)
+
+        # The failed start left no child row behind (the transaction rolled back).
+        assert_raises(KeyError) { store.observe_child_workflow("ghost-child") }
+      end
+    end
+
     test "fences stale durable object command completion writes with #{backend.name}" do
       with_durababble_store(backend, "conformance") do |store|
         command_id = store.enqueue_object_command(

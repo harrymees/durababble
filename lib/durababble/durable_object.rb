@@ -262,7 +262,11 @@ module Durababble
       true
     end
 
-    #: (Class, Object?, ?id: String?, ?worker_pool: String?, ?idempotency_key: String?, ?cancellation: Symbol | String, ?colocate: bool) -> ChildWorkflowHandle
+    # `colocate:` accepts `false` (independent placement), `true` (colocate with
+    # this object), or the String id of a sibling object of the same class to
+    # colocate the child with that specific parent. A String id naming an object
+    # with no durable_objects row raises.
+    #: (Class, Object?, ?id: String?, ?worker_pool: String?, ?idempotency_key: String?, ?cancellation: Symbol | String, ?colocate: bool | String) -> ChildWorkflowHandle
     def start_workflow(workflow_class, input, id: nil, worker_pool: nil, idempotency_key: nil, cancellation: :abandon, colocate: false)
       raise Error, "cannot start workflows from an exposed query" if @__durababble_query_context
       raise Error, "durable object workflow starts can only be scheduled from object commands" unless command_context
@@ -318,8 +322,11 @@ module Durababble
     # the same owner (a no-op); a different owner colocating the same id conflicts.
     # The child object is created lazily — this only records a lease-only binding
     # row and `initialize_state` still runs on the child's first claim. Returns a
-    # `DurableObjectRef` for the child.
-    #: (Class, id: String, ?worker_pool: String?, ?idempotency_key: String?, ?colocate: bool) -> DurableObjectRef
+    # `DurableObjectRef` for the child. `colocate:` accepts `true` (colocate with
+    # this object), `false` (independent), or the String id of a sibling object of
+    # the same class as this one to colocate against that specific parent; a String
+    # id naming an object with no durable_objects row raises.
+    #: (Class, id: String, ?worker_pool: String?, ?idempotency_key: String?, ?colocate: bool | String) -> DurableObjectRef
     def start_object(object_class, id:, worker_pool: nil, idempotency_key: nil, colocate: true)
       raise Error, "cannot start durable objects from an exposed query" if @__durababble_query_context
       raise Error, "durable object starts can only be scheduled from object commands" unless command_context

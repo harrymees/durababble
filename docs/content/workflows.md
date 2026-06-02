@@ -178,7 +178,7 @@ Cancellation is explicit. `cancellation: :request_cancel` asks Durababble to req
 
 ### Colocating Child Workflows
 
-Passing `colocate: true` asks Durababble to run the child on the same worker as the durable object that starts it. Colocation is opt-in, defaults to `false`, and is supported only from inside a durable object command — an object may colocate the child workflows and child objects it creates, but workflow-to-workflow colocation is not supported and requesting `colocate: true` from a workflow execution raises `ArgumentError`. The flag is part of the child's idempotency identity, so a retried start must keep the same `colocate:` value it first used.
+Passing `colocate: true` asks Durababble to run the child on the same worker as the durable object that starts it. Colocation is opt-in, defaults to `false`, and is supported only from inside a durable object command — an object may colocate the child workflows and child objects it creates, but workflow-to-workflow colocation is not supported and requesting colocation from a workflow execution raises `ArgumentError`. Instead of `true` you can pass the String id of another object of the same class as the starting object (for example `colocate: "ledger-2024-q1"`) to colocate the child with that specific sibling; the sibling's type is implied by the starting object's class, naming a sibling with no durable object row raises, and a sibling that is itself colocated flattens the child to its root owner. The colocation choice is part of the child's idempotency identity, so a retried start must keep the same `colocate:` value it first used.
 
 ```ruby
 class Ledger < Durababble::DurableObject

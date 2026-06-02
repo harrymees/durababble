@@ -66,6 +66,31 @@ class DurababbleMysqlQueryPlanTest < DurababbleTestCase
           expected_access_types: ["const"],
           max_rows_examined_per_scan: 1,
         },
+        # Owner-lease colocation hot path: every colocated child claim re-acquires the
+        # parent object's lease, every child-object claim takes the lock SELECT, and every
+        # colocated child-workflow heartbeat renews the owner lease. All three resolve the
+        # full (object_type, object_id) PRIMARY key, so they must stay single-row lookups.
+        "colocated owner lease acquire probe" => {
+          sql: query_sql(:acquire_owner_object_lease),
+          params: ["owner", 60_000_000, "counter", "object-1", "owner"],
+          expected_key_fragment: "PRIMARY",
+          expected_access_types: ["range"],
+          max_rows_examined_per_scan: 1,
+        },
+        "colocated owner lease renew probe" => {
+          sql: query_sql(:renew_owner_object_lease),
+          params: [60_000_000, "counter", "object-1", "owner"],
+          expected_key_fragment: "PRIMARY",
+          expected_access_types: ["range"],
+          max_rows_examined_per_scan: 1,
+        },
+        "object lease lock probe" => {
+          sql: query_sql(:claim_object_lease_lock),
+          params: ["counter", "object-1", "owner"],
+          expected_key_fragment: "PRIMARY",
+          expected_access_types: ["const"],
+          max_rows_examined_per_scan: 1,
+        },
         "inbox idempotency probe" => {
           sql: query_sql(:existing_inbox_message_for_idempotency),
           params: [inbox_idempotency_hash("idempotency-1", target_kind: "object", target_type: "counter", target_id: "object-1")],

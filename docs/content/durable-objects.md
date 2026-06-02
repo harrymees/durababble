@@ -217,7 +217,7 @@ end
 
 The object command records the workflow as object-origin work using the durable mailbox command id, so retrying the same object command reattaches to the same workflow instead of starting a duplicate. Object commands should not synchronously wait for children; store the child id in object state, schedule a wake, receive a later command/signal, or read the child handle after the command commits.
 
-Object commands can pass `colocate: true` to `start_workflow` to bind the started workflow to the object so they run on the same worker. Colocation is an object-only capability: an object may colocate the child workflows it starts (and the child objects it starts, below), but workflow-to-workflow colocation is not supported. It is opt-in, only valid inside a command, and crash safe: the object's own lease acts as the master lease, so no other worker can claim the object while a colocated child is still running, and the object's lease is released only once no colocated child is live — so if both go idle they re-home together onto whichever worker picks one of them up. See [Colocating Child Workflows](workflows.md) for the full semantics.
+Object commands can pass `colocate: true` to `start_workflow` to bind the started workflow to the object so they run on the same worker. Instead of `true` you can pass the String id of another object of the same class as the calling object, e.g. `colocate: "tenant-42"`, to colocate the child with that specific sibling rather than the calling object; the sibling's type is implied by the calling object's class. If the named sibling has no durable object row the call raises. When the named sibling is itself colocated, the child flattens to that sibling's root owner. Colocation is an object-only capability: an object may colocate the child workflows it starts (and the child objects it starts, below), but workflow-to-workflow colocation is not supported. It is opt-in, only valid inside a command, and crash safe: the owner object's own lease acts as the master lease, so no other worker can claim the owner while a colocated child is still running, and the owner's lease is released only once no colocated child is live — so if both go idle they re-home together onto whichever worker picks one of them up. See [Colocating Child Workflows](workflows.md) for the full semantics.
 
 ### Starting Child Objects
 
@@ -236,7 +236,7 @@ class Tenant < Durababble::DurableObject
 end
 ```
 
-Passing `colocate: false` creates the child object as ordinary, independently-leased work. The default is `colocate: true` because the common reason to start a child object from a command is to keep related state on one worker.
+Passing `colocate: false` creates the child object as ordinary, independently-leased work. The default is `colocate: true` because the common reason to start a child object from a command is to keep related state on one worker. As with `start_workflow`, `colocate:` also accepts the String id of a sibling object of the same class to anchor the child to that specific owner instead of the calling object; naming a sibling with no durable object row raises, and a sibling that is itself colocated flattens the child to its root owner.
 
 ## Alarms
 

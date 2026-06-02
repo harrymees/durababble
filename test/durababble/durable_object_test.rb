@@ -294,6 +294,52 @@ class DurababbleDurableObjectTest < DurababbleTestCase
     end
   end
 
+  class ColocateChildWorkflow < Durababble::Workflow
+    workflow_name "colocate_child_workflow"
+
+    def run(input) = input
+  end
+
+  # Captures the colocate argument the durable object public API forwards to the
+  # store, so we can assert start_workflow / start_object pass true/false/String
+  # through verbatim (owner resolution itself is covered at the store layer).
+  class ColocateForwardingStore
+    attr_reader :workflow_starts, :object_starts
+
+    def initialize
+      @workflow_starts = []
+      @object_starts = []
+    end
+
+    def start_child_workflow(**kwargs)
+      @workflow_starts << kwargs
+      colocate = kwargs.fetch(:colocate)
+      owner_id = colocate == true ? kwargs.fetch(:parent_object_id) : (colocate || nil)
+      # Echo the request back as the persisted child row so ChildWorkflowReuse
+      # validation (run by start_workflow) sees a matching, consistent record.
+      {
+        "origin_kind" => kwargs.fetch(:origin_kind),
+        "parent_workflow_id" => kwargs[:parent_workflow_id],
+        "parent_command_id" => kwargs[:parent_command_id],
+        "parent_object_type" => kwargs[:parent_object_type],
+        "parent_object_id" => kwargs[:parent_object_id],
+        "parent_object_command_id" => kwargs[:parent_object_command_id],
+        "child_workflow_name" => kwargs.fetch(:child_workflow_name),
+        "child_workflow_id" => kwargs.fetch(:child_workflow_id),
+        "input" => kwargs.fetch(:input),
+        "worker_pool" => kwargs.fetch(:worker_pool),
+        "cancellation_policy" => kwargs.fetch(:cancellation_policy),
+        "colocated_owner_object_type" => owner_id.nil? ? nil : kwargs.fetch(:parent_object_type),
+        "colocated_owner_object_id" => owner_id,
+      }
+    end
+
+    def start_child_object(**kwargs)
+      @object_starts << kwargs
+      nil
+    end
+  end
+
   class ReadGateObject < Durababble::DurableObject
     object_type "read_gate_object"
 
@@ -1065,6 +1111,23 @@ class DurababbleDurableObjectTest < DurababbleTestCase
 
     assert_raises_matching(Durababble::Error, /cannot start workflows from an exposed query/) do
       QueryStartsWorkflowObject.handle("object-1", store:).boom
+    end
+  end
+
+  test "start_workflow and start_object forward the colocate argument verbatim to the store" do
+    context = Durababble::CommandContext.new(object_type: "read_gate_object", durable_id: "owner-1", command_id: "cmd-1", attempt_number: 1, idempotency_key: "idem", worker_id: "worker", lease_seconds: 60)
+
+    [false, true, "sibling-7"].each do |colocate|
+      store = ColocateForwardingStore.new
+      object = ReadGateObject.new(durable_id: "owner-1", command_context: context, store:)
+
+      object.start_workflow(ColocateChildWorkflow, { "value" => "v" }, id: "wf-#{colocate}", colocate:)
+      object.start_object(ReadGateObject, id: "child-#{colocate}", colocate:)
+
+      assert_equal 1, store.workflow_starts.length
+      assert_equal 1, store.object_starts.length
+      assert_equal colocate, store.workflow_starts.first.fetch(:colocate)
+      assert_equal colocate, store.object_starts.first.fetch(:colocate)
     end
   end
 

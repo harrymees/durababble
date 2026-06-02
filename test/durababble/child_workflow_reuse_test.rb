@@ -63,4 +63,14 @@ class DurababbleChildWorkflowReuseTest < DurababbleTestCase
       reuse_args(child_row, input: { "value" => "different" }, colocate: false)
     end
   end
+
+  test "a string-id colocate matches any previously colocated child here; the owner identity is enforced at the store layer" do
+    reuse_args(child_row(colocated_owner_object_type: "counter", colocated_owner_object_id: "abc"), colocate: "sibling")
+  end
+
+  test "requesting string colocation against a previously non-colocated child is a conflict" do
+    assert_raises(Durababble::IdempotencyKeyConflict) do
+      reuse_args(child_row, colocate: "sibling")
+    end
+  end
 end
