@@ -237,11 +237,17 @@ class AgentLoopExampleTest < DurababbleTestCase
   def run_agent_loop_workers(backend, workflow_id, timeout: 30)
     workflow_store = Durababble::Store.connect(database_url: backend.database_url, schema:)
     object_store = Durababble::Store.connect(database_url: backend.database_url, schema:)
+    # Workflows and objects run in separate workers so object commands keep
+    # draining while a workflow step waits on a command result. Each worker runs
+    # with its own RPC server (Worker#start owns a background reactor when none
+    # is active) so the workflow's simple-RPC object queries route to the object
+    # worker that owns the lease.
     workflow_worker = Durababble::Worker.new(
       store: workflow_store,
       workflows: [AgentLoopExample::AgentLoopWorkflow],
       objects: [],
       worker_id: "agent-loop-workflow-test",
+      poll_interval: 0.01,
       migrate: false,
     )
     object_worker = Durababble::Worker.new(
@@ -249,40 +255,23 @@ class AgentLoopExampleTest < DurababbleTestCase
       workflows: {},
       objects: [AgentLoopExample::VirtualFileSystem],
       worker_id: "agent-loop-object-test",
+      poll_interval: 0.01,
       migrate: false,
     )
-    stop = false
-    errors = Queue.new
-    object_thread = Thread.new do
-      until stop
-        result = object_worker.tick
-        sleep(0.01) if result == :idle
-      end
-    rescue StandardError => e
-      errors << e
-    end
-    workflow_thread = Thread.new do
-      workflow_worker.tick until stop
-    rescue StandardError => e
-      errors << e
-    end
+    workflow_worker.start
+    object_worker.start
 
     deadline = Time.now + timeout
     loop do
-      raise errors.pop unless errors.empty?
-
       row = store.workflow(workflow_id)
-      return row if TERMINAL_STATUSES.include?(row.fetch("status"))
+      return row if row && TERMINAL_STATUSES.include?(row.fetch("status"))
       raise "agent loop workflow did not finish before timeout" if Time.now >= deadline
 
       sleep(0.02)
     end
   ensure
-    stop = true
-    workflow_thread&.join(1)
-    object_thread&.join(1)
-    workflow_thread&.kill if workflow_thread&.alive?
-    object_thread&.kill if object_thread&.alive?
+    object_worker&.shutdown(timeout: 5)
+    workflow_worker&.shutdown(timeout: 5)
     workflow_store&.close
     object_store&.close
   end

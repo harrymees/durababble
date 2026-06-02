@@ -31,7 +31,7 @@ module WebSocketBidiExample
       @port = port
       @store = Durababble::Store.connect(database_url:, schema:)
       @store.migrate!
-      @runtime = Durababble::WorkerRuntime.new(
+      @runtime = Durababble::Worker.new(
         workflows: [],
         objects: [GuessingGame],
         database_url:,

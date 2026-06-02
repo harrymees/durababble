@@ -5,7 +5,7 @@ weight: 35
 
 # Object Patterns
 
-Reference patterns for common durable object shapes. Each request/response example is executable against Durababble's local public API and runs under the docs test harness; hidden setup starts a worker or delivers wake messages where the visible snippet would normally be driven by application infrastructure. The [Live Bidirectional Channel](#live-bidirectional-channel) pattern at the end is the exception — a duplex conversation needs a running reactor and a `WorkerRuntime` to hold the lease, so it is shown as code you run inside `Async { }` rather than a harness snippet.
+Reference patterns for common durable object shapes. Each request/response example is executable against Durababble's local public API and runs under the docs test harness; hidden setup starts a worker or delivers wake messages where the visible snippet would normally be driven by application infrastructure. The [Live Bidirectional Channel](#live-bidirectional-channel) pattern at the end is the exception — a duplex conversation needs a running reactor and a `Worker` to hold the lease, so it is shown as code you run inside `Async { }` rather than a harness snippet.
 
 Durable objects work best when the id is a natural ownership boundary: one account, cart, chat room, tenant, document, stream, cache key, or rate-limit bucket. The examples here are adapted from common actor and Cloudflare Durable Objects patterns, including counters, RPC/session state, alarms, WebSocket-style rooms, KV coordination, streams, and live bidirectional channels; the local Durababble version uses object commands, queries, wake messages, and `expose_bidi` instead of Cloudflare-specific worker APIs.
 
@@ -571,7 +571,7 @@ class ApprovalGate < Durababble::DurableObject
   end
 end
 
-runtime = Durababble::WorkerRuntime.new(
+runtime = Durababble::Worker.new(
   workflows: [],
   objects: [ApprovalGate],
   database_url:,

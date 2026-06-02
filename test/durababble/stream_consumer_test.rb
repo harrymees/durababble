@@ -33,7 +33,7 @@ class DurababbleStreamConsumerTest < DurababbleTestCase
   end
 
   test "a durable-object stream with no lease and no local host raises NoActiveLease after the pull timeout" do
-    # Unsoundness fix: a plain consumer (no `Durababble.local_stream_host`)
+    # Unsoundness fix: a plain consumer (no `@store.local_stream_host`)
     # MUST NOT fall back to a local snapshot: a worker can claim the unified
     # object lease at any moment after the snapshot was read, leaving the
     # consumer emitting from a frozen view while commands mutate state on the

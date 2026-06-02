@@ -103,6 +103,7 @@ class DurababbleObservabilityTest < DurababbleTestCase
     include Durababble::TestSupport::FakeStoreCommandClaiming
 
     attr_reader :workflows, :steps, :attempts, :history
+    attr_accessor :local_worker_id, :local_transient_handler, :local_stream_host
 
     def initialize
       @next_id = 0
@@ -110,6 +111,9 @@ class DurababbleObservabilityTest < DurababbleTestCase
       @steps = Hash.new { |hash, key| hash[key] = [] }
       @attempts = Hash.new { |hash, key| hash[key] = [] }
       @history = Hash.new { |hash, key| hash[key] = [] }
+      @local_worker_id = nil
+      @local_transient_handler = nil
+      @local_stream_host = nil
     end
 
     def migrate! = self
@@ -225,10 +229,12 @@ class DurababbleObservabilityTest < DurababbleTestCase
   class ObjectStore
     Result = Data.define(:affected_rows)
 
-    # Every store exposes these owner-routing hooks (set as a pair by the worker
-    # runtime); a nil pair means this process runs no worker, so queries claim a
-    # synthesized local worker id.
-    attr_accessor :local_worker_id, :local_transient_handler
+    # Every store exposes these owner-routing hooks (set as a trio by the worker
+    # runtime). When a residency host + worker id are wired, an in-process query
+    # claims the lease and serves the read from the one warm resident instance;
+    # an unset trio means this process runs no worker, so queries activate-poll-
+    # route to a remote owner instead of materializing locally.
+    attr_accessor :local_worker_id, :local_transient_handler, :local_stream_host
 
     def initialize
       @state = {}
@@ -326,8 +332,9 @@ class DurababbleObservabilityTest < DurababbleTestCase
       @commands.fetch(command_id).merge!("status" => "pending", "error" => error, "locked_by" => nil, "worker_id" => worker_id, "ready_at" => ready_at)
     end
 
-    # drain_object_inbox releases the unified object lease in its ensure block;
-    # this double does not model the lease, so the release is a no-op.
+    # The executor drains inside an ephemeral residency host that evicts (and so
+    # releases the unified object lease) after the drain; this double does not
+    # model the lease, so the release is a no-op.
     def release_object_lease(**) = false
   end
 
@@ -434,6 +441,12 @@ class DurababbleObservabilityTest < DurababbleTestCase
     assert_equal :worked, Durababble::Worker.new(store: runtime_store, workflows: [workflow], worker_id: "worker-observed").tick
 
     object_store = ObjectStore.new
+    # Wire the store as a residency node so the in-process query is served from a
+    # warm resident instance (the production owner-query path), emitting the
+    # object.query span, instead of routing to a remote owner.
+    object_store.local_worker_id = "object-observed"
+    object_store.local_stream_host = Durababble::ObjectStreamHost.new(store: object_store, worker_id: "object-observed", node_id: "object-observed", objects: [ObservedCounter], lease_seconds: 30)
+    object_store.local_transient_handler = Durababble::DurableObjectTransientHandler.new(store: object_store, objects: [ObservedCounter], node_id: "object-observed")
     counter = ObservedCounter.handle("counter-1", store: object_store)
     assert_equal({ "count" => 5 }, counter.add(5))
     assert_equal 5, counter.count

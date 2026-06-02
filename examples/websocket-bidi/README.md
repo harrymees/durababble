@@ -124,10 +124,10 @@ Values cross the wire with the same serialization as command arguments and resul
 
 ## Hosting
 
-`expose_bidi` is object-only and routes to whichever node holds the object's unified lease, just like an object stream. A `WorkerRuntime` is all you need to host one — it stands up the RPC server, wires the bidi dispatcher, and renews the lease:
+`expose_bidi` is object-only and routes to whichever node holds the object's unified lease, just like an object stream. A `Worker` is all you need to host one — it stands up the RPC server, wires the bidi dispatcher, and renews the lease:
 
 ```ruby
-runtime = Durababble::WorkerRuntime.new(
+runtime = Durababble::Worker.new(
   workflows: [],
   objects: [GuessingGame],
   database_url:,

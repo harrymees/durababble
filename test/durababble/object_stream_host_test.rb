@@ -531,11 +531,19 @@ class DurababbleObjectStreamHostTest < DurababbleTestCase
     host&.stop!
   end
 
-  test "renewal loop catches exceptions from the store and logs them" do
+  test "a failed renewal tick is logged and the loop recovers, renewing again on the next pass" do
+    # A transient store error on one renewal tick must not kill the loop: it logs
+    # the failure and keeps renewing every held lease on subsequent ticks. The
+    # first renew raises; a later renew succeeds, proving the loop survived.
     store = FakeLeaseStore.new(holder: "host-worker")
-    def store.renew_object_lease(**)
-      @renews << :attempted
-      raise StandardError, "renew blew up"
+    attempts = Async::Queue.new
+    store.define_singleton_method(:renew_object_lease) do |**kwargs|
+      @renews << kwargs
+      count = @renews.size
+      attempts.enqueue(count)
+      raise StandardError, "renew blew up" if count == 1
+
+      true
     end
     host = build_host(store:, renew_interval: 0.02)
     captured = Async::Queue.new
@@ -545,22 +553,60 @@ class DurababbleObjectStreamHostTest < DurababbleTestCase
 
     Async do |task|
       host.start_async(parent: task)
-      started = Async::Queue.new
       proceed = Async::Queue.new
       Durababble.stub(:logger, fake_logger) do
         holder = task.async do
           host.with_lease(worker_pool: "default", object_type: "t", object_id: "x") do
-            started.enqueue(:go)
             proceed.dequeue
           end
         end
-        started.dequeue
+        # The first tick raises and is logged as a recoverable failure.
         msg = task.with_timeout(1) { captured.dequeue }
-        assert_match(/renewal loop crashed/, msg)
+        assert_match(/renewal tick failed, will retry/, msg)
+        # The loop keeps going: a later tick renews the still-held lease.
+        task.with_timeout(1) { loop { break if attempts.dequeue >= 2 } }
+        assert(
+          host.holds?(worker_pool: "default", object_type: "t", object_id: "x"),
+          "a recoverable renewal failure must not flag the lease lost",
+        )
         proceed.enqueue(:done)
         holder.wait
       end
     end.wait
+  ensure
+    host&.stop!
+  end
+
+  test "an instance built after the lease is lost is torn down (on_destroy) before NoActiveLease" do
+    # If the lease is lost while `ensure_instance` builds the resident object,
+    # the freshly built instance can never be served — but `on_create`/`on_load`
+    # may already have acquired a real resource. The host must run `on_destroy`
+    # on that orphan before surfacing the lost lease, so nothing leaks.
+    ResidencyFixture.events = []
+    store = FakeLeaseStore.new(holder: "host-worker")
+    host = build_resident_host(store:)
+
+    # Simulate losing the lease mid-build: after the instance is constructed
+    # (running on_create), drop the entry so the post-build publish check sees
+    # no live lease and treats the instance as an orphan.
+    original_build = host.method(:build_resident_instance)
+    host.define_singleton_method(:build_resident_instance) do |object_type:, object_id:, worker_pool:|
+      instance = original_build.call(object_type:, object_id:, worker_pool:)
+      @entries.delete([object_type, object_id])
+      instance
+    end
+
+    host.with_lease(worker_pool: "default", object_type: "residency_fixture", object_id: "r1") do
+      assert_raises(Durababble::WorkflowRpc::NoActiveLease) do
+        host.resident_instance(object_type: "residency_fixture", object_id: "r1", worker_pool: "default")
+      end
+    end
+
+    assert_equal(
+      [[:on_create, "r1"], [:on_destroy, "r1"]],
+      ResidencyFixture.events,
+      "the orphaned instance is materialized then torn down before the lost lease surfaces",
+    )
   ensure
     host&.stop!
   end

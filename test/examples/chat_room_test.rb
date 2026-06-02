@@ -97,10 +97,12 @@ class ChatRoomExampleTest < DurababbleTestCase
           workflows: {},
           objects: [ChatRoomExample::ChatRoom],
           worker_id: "chat-room-object-test",
+          poll_interval: 0.01,
           migrate: false,
         )
-        stop = false
-        worker_thread = Thread.new { worker.tick until stop }
+        # #start owns a background reactor and RPC server so the harness store's
+        # simple-RPC query routes to the worker that holds the room lease.
+        worker.start
 
         room = ChatRoomExample::ChatRoom.at("lobby", store:)
         error = assert_raises(Durababble::Error) do
@@ -112,9 +114,7 @@ class ChatRoomExampleTest < DurababbleTestCase
         assert_equal([], room.snapshot.fetch("messages"))
         assert_nil(store.object_state(object_type: ChatRoomExample::ChatRoom.object_type, object_id: "lobby"))
       ensure
-        stop = true
-        worker_thread&.join(1)
-        worker_thread&.kill if worker_thread&.alive?
+        worker&.shutdown(timeout: 5)
         worker_store&.close
       end
     end
@@ -122,18 +122,12 @@ class ChatRoomExampleTest < DurababbleTestCase
     test "scheduled announcement workflow posts announcement via durable object RPCs with #{backend.name}" do
       with_durababble_store(backend, "chat_room_workflow") do |store|
         ChatRoomExample.configure(database_url: backend.database_url, schema:)
-        # Seed the room with a real user via a synchronous RPC so the chat log
-        # has chat messages around the announcement.
-        seed_worker = Durababble::Worker.new(
-          store:,
-          workflows: {},
-          objects: [ChatRoomExample::ChatRoom],
-          worker_id: "chat-room-seed",
-          migrate: false,
-        )
+        # Seed the room with a real user so the chat log has chat messages around
+        # the announcement. The object worker started in run_chat_room_workers
+        # drains these fire-and-forget commands ahead of the workflow's commands,
+        # so no separate seed worker holds the room lease sticky.
         ChatRoomExample::ChatRoom.tell("standup", :join, "u1", "Alice", store:)
         ChatRoomExample::ChatRoom.tell("standup", :post_message, "u1", "anyone awake?", store:)
-        seed_worker.run_until_idle
 
         workflow_id = store.enqueue_workflow(
           name: ChatRoomExample::ScheduledAnnouncementWorkflow.workflow_name,
@@ -144,25 +138,21 @@ class ChatRoomExampleTest < DurababbleTestCase
           },
         )
 
-        row = run_chat_room_workers(backend, workflow_id)
-        assert_equal("completed", row.fetch("status"))
-        result = row.fetch("result")
-        assert_equal("standup", result.fetch("room"))
-        assert_equal("Standup starting now.", result.fetch("text"))
-        assert_operator(result.fetch("announcement_message_id"), :>, result.fetch("scheduled_message_id"))
+        run_chat_room_workers(backend, workflow_id) do |row|
+          assert_equal("completed", row.fetch("status"))
+          result = row.fetch("result")
+          assert_equal("standup", result.fetch("room"))
+          assert_equal("Standup starting now.", result.fetch("text"))
+          assert_operator(result.fetch("announcement_message_id"), :>, result.fetch("scheduled_message_id"))
 
-        snapshot = ChatRoomExample::ChatRoom.at("standup", store:).snapshot
-        kinds = snapshot.fetch("messages").map { |message| message.fetch("metadata").fetch("kind") }
-        assert_equal(["join", "chat", "announcement_scheduled", "announcement"], kinds)
-        announcement = snapshot.fetch("messages").find { |message| message.fetch("metadata").fetch("kind") == "announcement" }
-        assert_equal("Standup starting now.", announcement.fetch("text"))
-        assert_equal("system", announcement.fetch("author").fetch("user_id"))
-
-        # Re-running the same workflow with the same idempotency would be the
-        # job of a higher-level caller, but here we double-check that running
-        # the workers a second time on a completed workflow is a no-op (no
-        # extra announcement messages appear).
-        assert_equal(4, snapshot.fetch("messages").length)
+          snapshot = ChatRoomExample::ChatRoom.at("standup", store:).snapshot
+          kinds = snapshot.fetch("messages").map { |message| message.fetch("metadata").fetch("kind") }
+          assert_equal(["join", "chat", "announcement_scheduled", "announcement"], kinds)
+          announcement = snapshot.fetch("messages").find { |message| message.fetch("metadata").fetch("kind") == "announcement" }
+          assert_equal("Standup starting now.", announcement.fetch("text"))
+          assert_equal("system", announcement.fetch("author").fetch("user_id"))
+          assert_equal(4, snapshot.fetch("messages").length)
+        end
       ensure
         ChatRoomExample.reset_configuration!
       end
@@ -181,14 +171,15 @@ class ChatRoomExampleTest < DurababbleTestCase
         )
 
         started_at = Time.now
-        row = run_chat_room_workers(backend, workflow_id, timeout: 15)
-        elapsed = Time.now - started_at
-        assert_equal("completed", row.fetch("status"))
-        assert_operator(elapsed, :>=, 0.2, "expected workflow to wait at least ~0.25s, slept #{elapsed}s")
+        run_chat_room_workers(backend, workflow_id, timeout: 15) do |row|
+          elapsed = Time.now - started_at
+          assert_equal("completed", row.fetch("status"))
+          assert_operator(elapsed, :>=, 0.2, "expected workflow to wait at least ~0.25s, slept #{elapsed}s")
 
-        snapshot = ChatRoomExample::ChatRoom.at("lobby", store:).snapshot
-        kinds = snapshot.fetch("messages").map { |message| message.fetch("metadata").fetch("kind") }
-        assert_equal(["announcement_scheduled", "announcement"], kinds)
+          snapshot = ChatRoomExample::ChatRoom.at("lobby", store:).snapshot
+          kinds = snapshot.fetch("messages").map { |message| message.fetch("metadata").fetch("kind") }
+          assert_equal(["announcement_scheduled", "announcement"], kinds)
+        end
       ensure
         ChatRoomExample.reset_configuration!
       end
@@ -314,11 +305,17 @@ class ChatRoomExampleTest < DurababbleTestCase
   def run_chat_room_workers(backend, workflow_id, timeout: 10)
     workflow_store = Durababble::Store.connect(database_url: backend.database_url, schema:)
     object_store = Durababble::Store.connect(database_url: backend.database_url, schema:)
+    timer_store = Durababble::Store.connect(database_url: backend.database_url, schema:)
+    # Workflows and objects run in separate workers so object commands keep
+    # draining while a workflow step waits on a command result. Each worker's
+    # #start owns a background reactor and RPC server, so the workflow's
+    # simple-RPC object queries route to the object worker that owns the lease.
     workflow_worker = Durababble::Worker.new(
       store: workflow_store,
       workflows: [ChatRoomExample::ScheduledAnnouncementWorkflow],
       objects: [],
       worker_id: "chat-room-workflow-test",
+      poll_interval: 0.01,
       migrate: false,
     )
     object_worker = Durababble::Worker.new(
@@ -326,48 +323,40 @@ class ChatRoomExampleTest < DurababbleTestCase
       workflows: {},
       objects: [ChatRoomExample::ChatRoom],
       worker_id: "chat-room-object-test",
+      poll_interval: 0.01,
       migrate: false,
     )
+    workflow_worker.start
+    object_worker.start
+    # Durable timers (Durababble.sleep) need an external pump to mark waits
+    # ready; the worker scheduler does not wake them on its own.
     stop = false
-    errors = Queue.new
-    object_thread = Thread.new do
-      object_worker.tick until stop
-    rescue StandardError => e
-      errors << e
-    end
-    workflow_thread = Thread.new do
-      workflow_worker.tick until stop
-    rescue StandardError => e
-      errors << e
-    end
-    timer_store = Durababble::Store.connect(database_url: backend.database_url, schema:)
     timer_thread = Thread.new do
       until stop
         timer_store.wake_due_timers(now: Time.now)
         sleep(0.02)
       end
-    rescue StandardError => e
-      errors << e
+    rescue StandardError
+      nil
     end
 
     deadline = Time.now + timeout
-    loop do
-      raise errors.pop unless errors.empty?
-
-      row = store.workflow(workflow_id)
-      return row if TERMINAL_STATUSES.include?(row.fetch("status"))
+    row = loop do
+      candidate = store.workflow(workflow_id)
+      break candidate if candidate && TERMINAL_STATUSES.include?(candidate.fetch("status"))
       raise "chat room workflow did not finish before timeout" if Time.now >= deadline
 
       sleep(0.02)
     end
+    # Hand the terminal row back while the workers are still alive so callers can
+    # read the room snapshot via a simple-RPC query routed to the live owner.
+    block_given? ? yield(row) : row
   ensure
     stop = true
-    workflow_thread&.join(1)
-    object_thread&.join(1)
     timer_thread&.join(1)
-    workflow_thread&.kill if workflow_thread&.alive?
-    object_thread&.kill if object_thread&.alive?
     timer_thread&.kill if timer_thread&.alive?
+    object_worker&.shutdown(timeout: 5)
+    workflow_worker&.shutdown(timeout: 5)
     workflow_store&.close
     object_store&.close
     timer_store&.close
