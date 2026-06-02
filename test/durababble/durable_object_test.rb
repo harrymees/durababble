@@ -311,10 +311,10 @@ class DurababbleDurableObjectTest < DurababbleTestCase
 
     class << self
       attr_accessor :events
-    end
 
-    def self.record(event, id)
-      (self.events ||= []) << [event, id]
+      def record(event, id)
+        (self.events ||= []) << [event, id]
+      end
     end
 
     def initialize_state
