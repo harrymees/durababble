@@ -17,10 +17,7 @@ class DurababbleQueryPlanTest < DurababbleTestCase
     :pg_child_workflow_by_child_id_for_update,
     :pg_child_workflow_rows_for_object,
     :pg_child_workflow_rows_for_parent,
-    :pg_claim_object_lease,
     :pg_claim_selected_target_activation,
-    :pg_claim_workflow_already_owned,
-    :pg_claim_workflow_for_activation_update,
     :pg_complete_fence,
     :pg_complete_inbox_message,
     :pg_complete_workflow,
@@ -45,6 +42,7 @@ class DurababbleQueryPlanTest < DurababbleTestCase
     :pg_inbox_message,
     :pg_inbox_messages_for,
     :pg_inbox_messages_for_worker_pool,
+    :pg_insert_child_object,
     :pg_insert_child_workflow,
     :pg_insert_inbox_message,
     :pg_insert_mailbox_sequence,
@@ -65,7 +63,13 @@ class DurababbleQueryPlanTest < DurababbleTestCase
     :pg_mark_workflow_cancellation_delivered,
     :pg_mark_workflow_running,
     :pg_mark_workflow_running_with_worker,
+    :pg_object_colocated_owner,
     :pg_outbox_by_key,
+    # Cold object-drain path. Its dual NOT EXISTS colocation guard can resolve via
+    # the colocated-owner partial indexes in production (seqscan on, real stats),
+    # but under the plan harness (enable_seqscan off, freshly bulk-loaded tables
+    # with no statistics) the planner picks the live-lease indexes and applies the
+    # owner columns as a post-filter — not representative, so we don't pin it.
     :pg_release_object_lease,
     :pg_renew_object_lease,
     :pg_retry_inbox_message,
@@ -135,6 +139,7 @@ class DurababbleQueryPlanTest < DurababbleTestCase
     :mysql_inbox_message,
     :mysql_inbox_messages_for,
     :mysql_inbox_messages_for_worker_pool,
+    :mysql_insert_child_object,
     :mysql_insert_child_workflow,
     :mysql_insert_fence,
     :mysql_insert_inbox_message,
@@ -158,6 +163,7 @@ class DurababbleQueryPlanTest < DurababbleTestCase
     :mysql_mark_workflow_cancellation_delivered,
     :mysql_mark_workflow_running,
     :mysql_mark_workflow_running_with_worker,
+    :mysql_object_colocated_owner,
     :mysql_object_state,
     :mysql_outbox_by_key,
     :mysql_outbox_message,
@@ -522,13 +528,37 @@ class DurababbleQueryPlanTest < DurababbleTestCase
     operations = {
       "claim_runnable_workflow" => {
         call: -> { store.claim_runnable_workflow(worker_id: "plan-worker", lease_seconds: 60) },
-        allowed_indexes: ["workflows_pkey", "workflows_claim_idx"],
-        allow_post_filter_indexes: ["workflows_claim_idx"],
+        # The folded colocation `own` CTE is a data-modifying CTE, so PostgreSQL
+        # always plans its owner-object lookup (durable_objects_pkey) even when the
+        # claimed candidate is not colocated and the join matches no rows.
+        allowed_indexes: ["workflows_pkey", "workflows_claim_idx", "durable_objects_pkey"],
+        allow_post_filter_indexes: ["workflows_claim_idx", "durable_objects_pkey"],
       },
       "claim_workflow" => {
         call: -> { store.claim_workflow(workflow_id: "pending-target", worker_id: "plan-worker", lease_seconds: 60) },
-        allowed_indexes: ["workflows_pkey", "workflows_pkey"],
-        allow_post_filter_indexes: ["workflows_pkey"],
+        allowed_indexes: ["workflows_pkey", "durable_objects_pkey"],
+        allow_post_filter_indexes: ["workflows_pkey", "durable_objects_pkey"],
+      },
+      "claim_workflow_for_activation" => {
+        # Colocated workflow whose owner object is free: the folded update acquires
+        # the owner lease (durable_objects_pkey) and claims the workflow in one shot.
+        call: -> { store.claim_workflow_for_activation(workflow_id: "colocated-activation", worker_id: "plan-worker", lease_seconds: 60) },
+        allowed_indexes: ["workflows_pkey", "durable_objects_pkey"],
+        allow_post_filter_indexes: ["workflows_pkey", "durable_objects_pkey"],
+      },
+      "claim_workflow_already_owned" => {
+        # Colocated workflow whose owner object is held by a live peer: the folded
+        # update no-ops, so the claim falls back to the already-owned re-check plus
+        # a conditional owner-lease acquire.
+        call: -> { store.claim_workflow(workflow_id: "colocated-owned", worker_id: "owner", lease_seconds: 60) },
+        allowed_indexes: ["workflows_pkey", "durable_objects_pkey"],
+        allow_post_filter_indexes: ["workflows_pkey", "durable_objects_pkey"],
+      },
+      "claim_object_lease" => {
+        # Colocated child object: existing/own/insert all key on durable_objects_pkey.
+        call: -> { store.claim_object_lease(worker_pool: "default", object_type: "counter", object_id: "colocated-child-object", worker_id: "owner", lease_seconds: 60) },
+        allowed_indexes: ["durable_objects_pkey"],
+        allow_post_filter_indexes: ["durable_objects_pkey"],
       },
       "heartbeat" => {
         call: -> { store.heartbeat(workflow_id: "running-owned", worker_id: "owner", lease_seconds: 60) },
@@ -553,6 +583,13 @@ class DurababbleQueryPlanTest < DurababbleTestCase
         call: -> { store.heartbeat_step(workflow_id: "running-owned", position: 0, worker_id: "owner", lease_seconds: 60, cursor: { "offset" => 1 }) },
         allowed_indexes: ["workflows_pkey", "steps_pkey", "step_attempts_workflow_position_status_started_idx"],
         allow_post_filter_indexes: ["workflows_pkey", "steps_pkey", "step_attempts_workflow_position_status_started_idx"],
+      },
+      "heartbeat_step_colocated" => {
+        # A colocated child workflow's step heartbeat also renews its owner object
+        # lease (durable_objects_pkey) so a peer cannot steal the owner on TTL.
+        call: -> { store.heartbeat_step(workflow_id: "colocated-running-host", position: 0, worker_id: "owner", lease_seconds: 60, cursor: { "offset" => 1 }) },
+        allowed_indexes: ["workflows_pkey", "steps_pkey", "step_attempts_workflow_position_status_started_idx", "durable_objects_pkey"],
+        allow_post_filter_indexes: ["workflows_pkey", "steps_pkey", "step_attempts_workflow_position_status_started_idx", "durable_objects_pkey"],
       },
       "current_workflow_lease" => {
         call: -> { store.current_workflow_lease("running-owned") },
@@ -823,6 +860,35 @@ class DurababbleQueryPlanTest < DurababbleTestCase
       INSERT INTO #{quoted_schema}.target_activations (worker_pool, target_kind, target_type, target_id, status, ready_at, locked_by, locked_until, created_at, updated_at)
       SELECT 'default', 'object', 'counter', 'expired-object-' || i, 'running', now() - interval '1 hour', 'owner', CASE WHEN i = 1 THEN now() - interval '1 minute' ELSE now() + interval '1 hour' END, now() - (i || ' seconds')::interval, now()
       FROM generate_series(1, 2000) AS i;
+
+      -- Colocation owner objects: their own lease is the single master lease for
+      -- any colocated children pointing at them.
+      INSERT INTO #{quoted_schema}.durable_objects (object_type, object_id, state, locked_by, locked_until, created_at, updated_at)
+      VALUES
+        ('counter', 'owner-host', decode('#{serialized_result}', 'hex'), 'owner', now() + interval '5 minutes', now() - interval '2 hours', now()),
+        ('counter', 'owner-activation', decode('#{serialized_result}', 'hex'), NULL, NULL, now() - interval '2 hours', now()),
+        ('counter', 'owner-taken', decode('#{serialized_result}', 'hex'), 'rival', now() + interval '5 minutes', now() - interval '2 hours', now());
+
+      -- A live colocated child object flattened to owner-host (populates the
+      -- durable_objects colocated-owner partial index + the release guard probe).
+      INSERT INTO #{quoted_schema}.durable_objects (object_type, object_id, state, locked_by, locked_until, colocated_owner_object_type, colocated_owner_object_id, created_at, updated_at)
+      VALUES
+        ('counter', 'colocated-child-object', decode('#{serialized_result}', 'hex'), 'owner', now() + interval '5 minutes', 'counter', 'owner-host', now() - interval '1 hour', now());
+
+      -- Colocated child workflows: one claimable (owner free), one whose owner is
+      -- held by a live peer (forces the already-owned fallback), one live child of
+      -- owner-host (drives the heartbeat owner-lease renewal + release guard).
+      INSERT INTO #{quoted_schema}.workflows (id, name, status, input, locked_by, locked_until, next_run_at, colocated_owner_object_type, colocated_owner_object_id, created_at, updated_at)
+      VALUES
+        ('colocated-activation', 'demo', 'pending', decode('#{serialized_count}', 'hex'), NULL, NULL, NULL, 'counter', 'owner-activation', now() - interval '90 minutes', now()),
+        ('colocated-owned', 'demo', 'running', decode('#{serialized_count}', 'hex'), 'owner', now() + interval '5 minutes', NULL, 'counter', 'owner-taken', now() - interval '3 hours', now()),
+        ('colocated-running-host', 'demo', 'running', decode('#{serialized_count}', 'hex'), 'owner', now() + interval '5 minutes', NULL, 'counter', 'owner-host', now() - interval '3 hours', now());
+
+      INSERT INTO #{quoted_schema}.steps (workflow_id, position, name, status, result, started_at, completed_at, updated_at)
+      VALUES ('colocated-running-host', 0, 'step-0', 'running', decode('#{serialized_result}', 'hex'), now() - interval '10 seconds', NULL, now());
+
+      INSERT INTO #{quoted_schema}.step_attempts (id, workflow_id, position, name, status, result, started_at, completed_at)
+      VALUES ('colocated-attempt-0', 'colocated-running-host', 0, 'step-0', 'running', decode('#{serialized_result}', 'hex'), now() - interval '10 seconds', NULL);
 
     SQL
   end

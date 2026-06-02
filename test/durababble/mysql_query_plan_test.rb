@@ -19,9 +19,11 @@ class DurababbleMysqlQueryPlanTest < DurababbleTestCase
       expectations = {
         "workflow claim probe" => {
           sql: query_sql(:claim_runnable_workflow, name_sql: ""),
-          params: ["default"],
+          params: ["default", "worker-1"],
           expected_key_fragment: "workflows_claim",
-          expected_access_types: ["range"],
+          # The owner-fence NOT EXISTS adds a correlated PRIMARY-key lookup on
+          # durable_objects (eq_ref), which is the optimal shape for that probe.
+          expected_access_types: ["range", "eq_ref"],
           max_rows_examined_per_scan: 4_000,
         },
         "expired workflow lease count probe" => {
@@ -60,6 +62,31 @@ class DurababbleMysqlQueryPlanTest < DurababbleTestCase
         "current object lease probe" => {
           sql: query_sql(:current_object_lease),
           params: ["counter", "object-1"],
+          expected_key_fragment: "PRIMARY",
+          expected_access_types: ["const"],
+          max_rows_examined_per_scan: 1,
+        },
+        # Owner-lease colocation hot path: every colocated child claim re-acquires the
+        # parent object's lease, every child-object claim takes the lock SELECT, and every
+        # colocated child-workflow heartbeat renews the owner lease. All three resolve the
+        # full (object_type, object_id) PRIMARY key, so they must stay single-row lookups.
+        "colocated owner lease acquire probe" => {
+          sql: query_sql(:acquire_owner_object_lease),
+          params: ["owner", 60_000_000, "counter", "object-1", "owner"],
+          expected_key_fragment: "PRIMARY",
+          expected_access_types: ["range"],
+          max_rows_examined_per_scan: 1,
+        },
+        "colocated owner lease renew probe" => {
+          sql: query_sql(:renew_owner_object_lease),
+          params: [60_000_000, "counter", "object-1", "owner"],
+          expected_key_fragment: "PRIMARY",
+          expected_access_types: ["range"],
+          max_rows_examined_per_scan: 1,
+        },
+        "object lease lock probe" => {
+          sql: query_sql(:claim_object_lease_lock),
+          params: ["counter", "object-1", "owner"],
           expected_key_fragment: "PRIMARY",
           expected_access_types: ["const"],
           max_rows_examined_per_scan: 1,
