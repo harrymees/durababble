@@ -404,16 +404,6 @@ module Durababble
       channel ? channel.cancelled? : false
     end
 
-    # Process-global `ObjectStreamHost` registered by the running worker
-    # runtime, used by `DurableObjectRef#open_object_stream` to self-route a
-    # first-opener via loopback RPC when no live lease yet exists. Cleared on
-    # runtime shutdown. With multiple worker runtimes in one process (test HA
-    # only) this is last-writer-wins; the high-value crash / evict / heartbeat
-    # tests are written at the RPC + dispatcher level where the host is passed
-    # in directly, so the caveat does not bite.
-    #: ObjectStreamHost?
-    attr_accessor :local_stream_host
-
     private
 
     #: () -> Symbol
@@ -481,7 +471,6 @@ require_relative "durababble/store"
 require_relative "durababble/engine"
 require_relative "durababble/run"
 require_relative "durababble/worker"
-require_relative "durababble/worker_runtime"
 
 require_relative "durababble/workflow_rpc"
 require_relative "durababble/result_stream"

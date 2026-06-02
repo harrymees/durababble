@@ -50,11 +50,8 @@ account = Account.at("acct_readme")
 
 <!-- DOCS:durable-object-example:hidden
 ```ruby
-worker_database_url = respond_to?(:backend_descriptor) ? backend_descriptor.database_url : Durababble.default_database_url
-worker_store = Durababble::Store.connect(database_url: worker_database_url, schema: store.schema)
 worker = Durababble::Worker.new(
-  store: worker_store,
-  workflows: [],
+  store:,
   objects: [Account],
   worker_id: "account-worker-1",
   migrate: false,
@@ -79,7 +76,6 @@ account.balance
 object_result = account.balance
 worker_thread.kill
 worker_thread.join
-worker_store.close
 object_result
 ```
 -->

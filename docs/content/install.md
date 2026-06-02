@@ -69,11 +69,11 @@ Durababble checks out connections as needed from the configured ActiveRecord poo
 
 A `Durababble::Worker` is enough for a single process: it polls the store, claims leases, and drains workflows and object inboxes. In production you usually run many workers across many pods, and they need to reach each other over the network so that simple RPCs (`expose`) and live command delivery (`expose_command`) can land on the worker that currently owns the workflow or durable object.
 
-`Durababble::WorkerRuntime` wraps a `Worker` with a gRPC-over-HTTP/2 RPC server (built on `async-grpc`) and is the production-shaped entry point. Start it from a caller-owned `Async` reactor (or pass an explicit parent task to `start_async`) so the scheduler and RPC server share the host application's async lifecycle. Each runtime advertises a worker identity in the form `worker-id@host:port`; the random worker id distinguishes this process incarnation, and the address suffix is the routable RPC endpoint. The lease row written when the runtime claims a workflow records that full identity as the owner. Any other worker that wants to RPC into the lease holder reads the same row, dials the address suffix, and sends the full expected identity so a new worker at a recycled address rejects messages meant for the old process:
+Calling `Durababble::Worker#start` boots a gRPC-over-HTTP/2 RPC server (built on `async-grpc`) alongside the scheduler — this is the production-shaped entry point. `start` reuses the current `Async` reactor when one is running and otherwise owns one on a background thread (pass an explicit parent task to `start_async` for full control), so the scheduler and RPC server share the host application's async lifecycle. Each worker advertises an identity in the form `worker-id@host:port`; the random worker id distinguishes this process incarnation, and the address suffix is the routable RPC endpoint. The lease row written when the worker claims a workflow records that full identity as the owner. Any other worker that wants to RPC into the lease holder reads the same row, dials the address suffix, and sends the full expected identity so a new worker at a recycled address rejects messages meant for the old process:
 
 ```ruby
 Async do
-  runtime = Durababble::WorkerRuntime.start(
+  worker = Durababble::Worker.start(
     store:,
     workflows: [FulfillOrder],
     objects: [Account],
@@ -84,11 +84,11 @@ Async do
   )
   sleep
 ensure
-  runtime&.shutdown(timeout: 10)
+  worker&.shutdown(timeout: 10)
 end
 ```
 
-`concurrency:` defaults to `1`. Raise it when you want denser compute in one Ruby process: the runtime schedules that many workflow tasks, target activations, and durable-object command drains at once using `async` fibers, while keeping one active work item per durable target identity inside the process. Size the application database pool for that concurrency plus RPC handlers and normal app traffic. In ActiveRecord applications, Durababble assumes fiber-isolated execution state is enabled before the runtime starts, for example `ActiveSupport::IsolatedExecutionState.isolation_level = :fiber`.
+`concurrency:` defaults to `1`. Raise it when you want denser compute in one Ruby process: the worker schedules that many workflow tasks, target activations, and durable-object command drains at once using `async` fibers, while keeping one active work item per durable target identity inside the process. Size the application database pool for that concurrency plus RPC handlers and normal app traffic. In ActiveRecord applications, Durababble assumes fiber-isolated execution state is enabled before the worker starts, for example `ActiveSupport::IsolatedExecutionState.isolation_level = :fiber`.
 
 The address suffix is the worker's public endpoint, so `rpc_host` must be a value other pods can actually connect to. In Kubernetes this is typically the pod IP exposed through the downward API; on bare metal it is the host's routable address. The transport is currently cleartext gRPC over HTTP/2 (h2c) with no built-in peer authentication, so the RPC port must only be reachable inside a trusted pod network — see ["Transport Security" in Cluster RPC](cluster-rpc.md#transport-security) for what's planned to harden this.
 

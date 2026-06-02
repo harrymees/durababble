@@ -109,7 +109,7 @@ class DurababbleWorkspaceNamespaceTest < DurababbleTestCase
     database_url = durababble_default_database_url
     runtime = nil
     with_env("DURABABBLE_SCHEMA" => "runtime_workspace_schema") do
-      runtime = Durababble::WorkerRuntime.new(
+      runtime = Durababble::Worker.new(
         database_url:,
         workflows: {},
         worker_pool: "namespace-test",

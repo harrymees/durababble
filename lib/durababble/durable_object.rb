@@ -360,7 +360,6 @@ module Durababble
     TRANSIENT_ROUTE_ATTEMPTS = 2
     TRANSIENT_OWNER_RELEASE_WAIT_SECONDS = 0.25
     TRANSIENT_OWNER_RELEASE_POLL_INTERVAL = 0.005
-    LOCAL_QUERY_LEASE_SECONDS = 30
 
     class TransientRequest
       #: String
@@ -478,8 +477,8 @@ module Durababble
     # An object stream routes to the unified `durable_objects` lease holder when
     # one exists, so producers (and the commands they observe) all run on the
     # single exclusive owner node. When no live lease exists but this process is
-    # itself a worker, the consumer self-routes to its own RPC server via
-    # `Durababble.local_stream_host`; the server-side dispatcher then claims the
+    # itself a worker, the consumer self-routes to its own RPC server via the
+    # store's `local_stream_host`; the server-side dispatcher then claims the
     # lease as part of `with_lease`, so the first opener becomes the owner.
     # When no lease and no local host exists (plain consumer / external caller),
     # the consumer asks the scheduler to activate the object via
@@ -492,7 +491,7 @@ module Durababble
       lease = @store.current_object_lease(@object_class.object_type, @durable_id)
       if lease
         open_remote_object_stream(method_name, args:, kwargs:, lease:)
-      elsif (host = Durababble.local_stream_host)
+      elsif (host = @store.local_stream_host)
         synthetic = { "worker_id" => host.worker_id, "worker_pool" => host.worker_pool }
         open_remote_object_stream(method_name, args:, kwargs:, lease: synthetic)
       else
@@ -608,7 +607,8 @@ module Durababble
     # Bootstrap activation and poll for an owner. Returns a lease row once a
     # worker has claimed the per-object lease, or raises `NoActiveLease` after
     # the wait window elapses. Re-upserts periodically so the activation row
-    # stays pending across the wait. Exits early if the consumer cancelled.
+    # stays pending across the wait. Streams pass a `writer` so a cancelled
+    # consumer exits early; queries pass none.
     #: (store: untyped, worker_pool: String, object_type: String, object_id: String, ?writer: untyped) -> Hash[String, Object?]
     def pull_object_owner(store:, worker_pool:, object_type:, object_id:, writer: nil)
       deadline = Time.now + STREAM_PULL_TIMEOUT
@@ -653,7 +653,7 @@ module Durababble
       lease = @store.current_object_lease(object_type, @durable_id)
       if lease
         run_object_remote_bidi(method_name, args:, kwargs:, lease:, block:)
-      elsif (host = Durababble.local_stream_host)
+      elsif (host = @store.local_stream_host)
         synthetic = { "worker_id" => host.worker_id, "worker_pool" => host.worker_pool }
         run_object_remote_bidi(method_name, args:, kwargs:, lease: synthetic, block:)
       else
@@ -814,7 +814,9 @@ module Durababble
     # No node owns the object. When this process runs a residency host, claim the
     # lease and become the resident owner (materialize via `on_create`/`on_load`,
     # keep it warm; idle-TTL evicts later). A pure-client process with no host
-    # falls back to a transient claim-read-release.
+    # asks the scheduler to activate the object, polls for the worker that claims
+    # the lease, then routes the read there so `on_load` always runs on the
+    # resident owner before the query executes — never a local throwaway.
     #: (Symbol, args: Array[Object?], kwargs: Hash[Symbol, Object?], block: Object?) -> Object?
     def invoke_claimed_local_query(method_name, args:, kwargs:, block:)
       object_type = @object_class.object_type
@@ -833,35 +835,8 @@ module Durababble
         end
       end
 
-      invoke_transient_claimed_local_query(method_name, args:, kwargs:, block:)
-    end
-
-    #: (Symbol, args: Array[Object?], kwargs: Hash[Symbol, Object?], block: Object?) -> Object?
-    def invoke_transient_claimed_local_query(method_name, args:, kwargs:, block:)
-      worker_id = local_query_worker_id
-      holder = @store.claim_object_lease(
-        worker_pool: @worker_pool,
-        object_type: @object_class.object_type,
-        object_id: @durable_id,
-        worker_id:,
-        lease_seconds: LOCAL_QUERY_LEASE_SECONDS,
-      )
-      raise WorkflowRpc::NoActiveLease, "durable object #{@object_class.object_type}/#{@durable_id} has no active owner" unless holder
-
-      worker_pool = lease_worker_pool(holder)
-      begin
-        invoke_local_query(method_name, args:, kwargs:, block:, worker_pool:)
-      ensure
-        @store.release_object_lease(object_type: @object_class.object_type, object_id: @durable_id, worker_id:)
-      end
-    end
-
-    #: (Symbol, args: Array[Object?], kwargs: Hash[Symbol, Object?], block: Object?, worker_pool: String) -> Object?
-    def invoke_local_query(method_name, args:, kwargs:, block:, worker_pool:)
-      state = DurableObject.state_from_store(@store, object_type: @object_class.object_type, object_id: @durable_id)
-      object = @object_class.new(durable_id: @durable_id, state:, store: @store, worker_pool:) #: as untyped
-      object.instance_variable_set(:@__durababble_query_context, true)
-      run_local_query(object, method_name:, args:, kwargs:, block:)
+      lease = pull_object_owner(store: @store, worker_pool: @worker_pool, object_type:, object_id: @durable_id)
+      invoke_remote_query(method_name, args:, kwargs:, lease:)
     end
 
     #: (untyped, method_name: Symbol, args: Array[Object?], kwargs: Hash[Symbol, Object?], block: Object?) -> Object?
@@ -874,21 +849,16 @@ module Durababble
     # The residency host for this process, but only when it owns the same worker
     # id the store routes leases to — otherwise a claim here would race the real
     # owner. Returns nil for pure-client processes (no host) so the caller can
-    # fall back to a transient claim-read-release.
+    # fall back to activate-poll-route.
     #: () -> ObjectStreamHost?
     def local_residency_host
-      host = Durababble.local_stream_host #: as ObjectStreamHost?
+      host = @store.local_stream_host #: as ObjectStreamHost?
       return unless host
 
       worker_id = resolved_local_worker_id
       return if worker_id.nil?
 
       host if host.worker_id == worker_id
-    end
-
-    #: () -> String
-    def local_query_worker_id
-      resolved_local_worker_id || "durababble-local-query-#{Process.pid}-#{SecureRandom.hex(6)}"
     end
 
     # The worker id the store routes leases to. Nil for a pure-client process that
@@ -1019,17 +989,18 @@ module Durababble
       args = payload.fetch("args", [])
       kwargs = symbolize_keys(payload.fetch("kwargs", {}))
       object_type = object_class.object_type
-      host = Durababble.local_stream_host #: as ObjectStreamHost?
-      if host && host.worker_id == node_id
-        host.with_resident(object_type:, object_id:, worker_pool:) do |object|
-          object = object #: as untyped
-          object.__durababble_rebind!(state: DurableObject.state_from_store(@store, object_type:, object_id:), store: @store, worker_pool:, command_context: nil, query: true)
-          run_query(object, method_name:, args:, kwargs:)
-        end
-      else
-        state = DurableObject.state_from_store(@store, object_type:, object_id:)
-        object = object_class.new(durable_id: object_id, state:, store: @store, worker_pool:) #: as untyped
-        object.instance_variable_set(:@__durababble_query_context, true)
+      # This handler only runs on the node that holds the object lease (the RPC
+      # is owner-routed), so a residency host is always wired here. If it is
+      # gone, the lease moved out from under us mid-call: raise `StaleLease` so
+      # the caller re-resolves the owner rather than serving a throwaway snapshot.
+      host = @store.local_stream_host #: as ObjectStreamHost?
+      unless host && host.worker_id == node_id
+        raise WorkflowRpc::StaleLease, "durable object #{object_type}/#{object_id} is no longer resident on #{node_id}"
+      end
+
+      host.with_resident(object_type:, object_id:, worker_pool:) do |object|
+        object = object #: as untyped
+        object.__durababble_rebind!(state: DurableObject.state_from_store(@store, object_type:, object_id:), store: @store, worker_pool:, command_context: nil, query: true)
         run_query(object, method_name:, args:, kwargs:)
       end
     end
@@ -1048,59 +1019,66 @@ module Durababble
   end
 
   class DurableObjectExecutor
-    #: (store: Store, objects: Object, worker_id: String, lease_seconds: Numeric, ?worker_pool: String) -> void
-    def initialize(store:, objects:, worker_id:, lease_seconds:, worker_pool: "default")
+    #: (store: Store, objects: Object, worker_id: String, lease_seconds: Numeric, ?worker_pool: String, ?object_stream_host: ObjectStreamHost?) -> void
+    def initialize(store:, objects:, worker_id:, lease_seconds:, worker_pool: "default", object_stream_host: nil)
       @store = store
       @objects = Durababble.normalize_objects(objects)
       @worker_id = worker_id
       @lease_seconds = lease_seconds
       @worker_pool = worker_pool
+      # Drains always run against a residency host so commands execute on the one
+      # warm instance and `on_load`/`on_create` fire before any command body. A
+      # running worker passes its shared process host (sticky residency + renewal
+      # keep the object warm for future RPCs). Callers with no host (DST, direct
+      # unit tests) get an ephemeral synchronous host: with no Async parent its
+      # renewal task no-ops, so it materializes inline. Since nothing else shares
+      # that host or serves follow-on RPCs from it, we own its lifecycle and evict
+      # after the drain so the sticky lease is released instead of lingering.
+      @owns_host = object_stream_host.nil?
+      @object_stream_host = object_stream_host || ObjectStreamHost.new(
+        store: @store,
+        worker_id: @worker_id,
+        node_id: @worker_id,
+        worker_pool: @worker_pool,
+        lease_seconds: @lease_seconds.to_i,
+        objects: @objects,
+      )
     end
 
     #: (String, object_id: String, ?limit: Integer) -> Integer
     def drain_object_inbox(object_type, object_id:, limit: 10)
       object_class = @objects.fetch(object_type)
       drained = 0
-      while drained < limit
-        messages = @store.claim_inbox_messages(
-          worker_pool: @worker_pool,
-          target_kind: "object",
-          target_type: object_type,
-          target_id: object_id,
-          worker_id: @worker_id,
-          lease_seconds: @lease_seconds,
-          limit: 1,
-        )
-        break if messages.empty?
+      # Hold the residency lease across the whole drain so every command runs on
+      # the host's single warm instance (`build_object` rebinds it per message)
+      # and a concurrent stream RPC sharing this host keeps the lease alive past
+      # the drain. `with_lease` retains the lease at refcount 0 (sticky
+      # residency) — release is owned by the host's idle-TTL / evict / shutdown,
+      # not by drain return, so the object stays warm for follow-on RPCs.
+      @object_stream_host.with_lease(worker_pool: @worker_pool, object_type:, object_id:, lease_seconds: @lease_seconds.to_i) do
+        while drained < limit
+          messages = @store.claim_inbox_messages(
+            worker_pool: @worker_pool,
+            target_kind: "object",
+            target_type: object_type,
+            target_id: object_id,
+            worker_id: @worker_id,
+            lease_seconds: @lease_seconds,
+            limit: 1,
+          )
+          break if messages.empty?
 
-        messages.each do |message|
-          drained += 1
-          dispatch_message(object_class, object_id:, message:)
+          messages.each do |message|
+            drained += 1
+            dispatch_message(object_class, object_id:, message:)
+          end
         end
       end
+      # An executor-owned ephemeral host has no renewal task and serves no
+      # follow-on RPCs, so release the sticky lease here rather than leaving it
+      # warm. A shared process host keeps residency under its own lifecycle.
+      @object_stream_host.evict!(worker_pool: @worker_pool, object_type:, object_id:) if @owns_host
       drained
-    ensure
-      # The gated claim inside `claim_inbox_messages` acquires the unified object
-      # lease as part of taking command rows; releasing it when drain returns hands
-      # ownership back so another worker (or this one's stream lane on a future
-      # opener) can claim. Skipping this release would strand the lease for
-      # `lease_seconds` after the worker idles, blocking any other node from
-      # picking up the next command. Every Store implementation provides
-      # `release_object_lease`; the base no-op falls through cleanly when no
-      # lease was actually taken.
-      #
-      # However, if an `ObjectStreamHost` on this process currently holds the
-      # SAME unified lease (because a `with_lease` refcount is keeping a stream
-      # RPC alive on this worker), releasing the row here would yank the lease
-      # out from under that stream and surface as a `StaleLease`. The host
-      # claimed via `Store#claim_object_lease` with this worker's id (idempotent
-      # when we already held it), so its refcount is the authoritative signal
-      # for "an in-flight stream still needs this lease": defer to it and let
-      # the host's own release run when refcount drops to zero.
-      host = Durababble.local_stream_host #: as ObjectStreamHost?
-      unless host && host.worker_id == @worker_id && host.holds?(worker_pool: @worker_pool, object_type:, object_id:)
-        @store.release_object_lease(object_type:, object_id:, worker_id: @worker_id)
-      end
     end
 
     private
@@ -1173,19 +1151,15 @@ module Durababble
         worker_id: @worker_id,
       )
 
-      # The drain runs inside the host's `with_lease`, so when a resident host
-      # owns this lease the command must execute against the one warm instance
-      # (the expensive user resource set up in `on_load` lives there). Rebind it
-      # with freshly-read durable state + this command's context. Without a host
-      # (direct executor use in tests / pure-client drains), build a throwaway.
-      host = Durababble.local_stream_host #: as ObjectStreamHost?
-      if host && host.worker_id == @worker_id && host.holds?(worker_pool:, object_type:, object_id:)
-        object = host.resident_instance(object_type:, object_id:, worker_pool:) #: as untyped
-        object.__durababble_rebind!(state:, store: @store, worker_pool:, command_context: context, query: false)
-        return object
-      end
-
-      object_class.new(durable_id: object_id, state:, store: @store, command_context: context, worker_pool:) #: as untyped
+      # The drain runs inside the host's `with_lease`, so the command executes
+      # against the one warm instance (the expensive user resource set up in
+      # `on_load`/`on_create` lives there). `resident_instance` materializes it
+      # exactly once on the first message — running the lifecycle hook before any
+      # command body — then we rebind it with freshly-read durable state + this
+      # command's context so crash-safety never depends on resident memory.
+      object = @object_stream_host.resident_instance(object_type:, object_id:, worker_pool:) #: as untyped
+      object.__durababble_rebind!(state:, store: @store, worker_pool:, command_context: context, query: false)
+      object
     end
 
     #: (untyped) -> untyped

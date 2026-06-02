@@ -20,12 +20,12 @@ module AgentLoopExample
       @store = Durababble::Store.connect(database_url:, schema:)
       @store.migrate!
       AgentLoopExample.configure(database_url:, schema:)
-      # Everything runs in the default worker pool. WorkerRuntime requires the
+      # Everything runs in the default worker pool. Worker requires the
       # pool name explicitly, but because it is the default, nothing in the
       # workflow steps, the enqueue, or the snapshot query has to name a pool.
       # Workflows and objects are split across two runtimes so object work can
       # keep draining while a workflow step waits for a command result.
-      @workflow_runtime = Durababble::WorkerRuntime.new(
+      @workflow_runtime = Durababble::Worker.new(
         workflows: [AgentLoopWorkflow],
         objects: [],
         database_url:,
@@ -33,7 +33,7 @@ module AgentLoopExample
         worker_pool: "default",
         poll_interval: 0.05,
       )
-      @object_runtime = Durababble::WorkerRuntime.new(
+      @object_runtime = Durababble::Worker.new(
         workflows: [],
         objects: [VirtualFileSystem],
         database_url:,

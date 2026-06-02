@@ -41,6 +41,8 @@ module Durababble
     attr_accessor :local_worker_id
     #: Object
     attr_accessor :local_transient_handler
+    #: ObjectStreamHost?
+    attr_accessor :local_stream_host
 
     class << self
       #: (*Object?, **Object?) ?{ (Object?) -> Object? } -> Store
@@ -185,6 +187,7 @@ module Durababble
       @local_workflow_rpc_handlers = nil
       @local_worker_id = nil
       @local_transient_handler = nil
+      @local_stream_host = nil
     end
 
     #: () -> void

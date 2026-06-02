@@ -153,12 +153,12 @@ The `websocket` object here is a minimal RFC 6455 endpoint — just enough to ca
 
 ## Step 4: Hosting And Accepting Connections
 
-To host the object we use a `WorkerRuntime`: it stands up the RPC server, wires the bidi dispatcher, and renews the object's lease. `start` is non-blocking and spawns the worker onto the current reactor, so the same `Async` block can both host the object and accept sockets. Each accepted connection gets its own fiber, its own game id, and its own random secret, seeded with the durable `arm` command before the channel opens.
+To host the object we use a `Worker`: it stands up the RPC server, wires the bidi dispatcher, and renews the object's lease. Called inside an `Async` block, `start` is non-blocking and attaches the worker to the current reactor, so the same block can both host the object and accept sockets. Each accepted connection gets its own fiber, its own game id, and its own random secret, seeded with the durable `arm` command before the channel opens.
 
 ```ruby
 worker_pool = "websocket-bidi"
 
-runtime = Durababble::WorkerRuntime.new(
+runtime = Durababble::Worker.new(
   workflows: [],
   objects: [GuessingGame],
   database_url:,

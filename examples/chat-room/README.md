@@ -2,7 +2,7 @@
 
 This example shows a multi-user chat room implemented on top of Durababble. Each room is a `Durababble::DurableObject` keyed by room name; every join, leave, topic change, and chat post is an `expose_command` so the message log survives process restarts and dedupes by idempotency key. A small `ScheduledAnnouncementWorkflow` demonstrates durable orchestration: it records that an announcement is queued, optionally durably sleeps via `Durababble.sleep`, and then posts the announcement to the room — each step a durable RPC against the room object.
 
-Start with `chat_room.rb` when reading the example. It contains the `ChatRoom` durable object and the `ScheduledAnnouncementWorkflow`. `server.rb` is the local HTTP API + static web UI wrapper, hosted with two `WorkerRuntime` pools (one for workflows, one for the room object) — the same shape as the agent-loop example.
+Start with `chat_room.rb` when reading the example. It contains the `ChatRoom` durable object and the `ScheduledAnnouncementWorkflow`. `server.rb` is the local HTTP API + static web UI wrapper, hosted with two `Worker` pools (one for workflows, one for the room object) — the same shape as the agent-loop example.
 
 Run the web UI:
 

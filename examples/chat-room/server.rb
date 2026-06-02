@@ -23,7 +23,7 @@ module ChatRoomExample
       @store = Durababble::Store.connect(database_url:, schema:)
       @store.migrate!
       ChatRoomExample.configure(database_url:, schema:, workflow_worker_pool: WORKFLOW_WORKER_POOL, object_worker_pool: OBJECT_WORKER_POOL)
-      @workflow_runtime = Durababble::WorkerRuntime.new(
+      @workflow_runtime = Durababble::Worker.new(
         workflows: [ScheduledAnnouncementWorkflow],
         objects: [],
         database_url:,
@@ -31,7 +31,7 @@ module ChatRoomExample
         worker_pool: ChatRoomExample.workflow_worker_pool,
         poll_interval: 0.05,
       )
-      @object_runtime = Durababble::WorkerRuntime.new(
+      @object_runtime = Durababble::Worker.new(
         workflows: [],
         objects: [ChatRoom],
         database_url:,
@@ -39,7 +39,7 @@ module ChatRoomExample
         worker_pool: ChatRoomExample.object_worker_pool,
         poll_interval: 0.05,
       )
-      # WorkerRuntime processes activations and inbox messages, but durable
+      # Worker processes activations and inbox messages, but durable
       # timers (Durababble.sleep / wait_until) still need an external mechanism
       # to mark waits ready. A tiny async task polling wake_due_timers
       # keeps scheduled announcements with non-zero delays moving forward.

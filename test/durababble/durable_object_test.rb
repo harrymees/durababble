@@ -47,8 +47,11 @@ class DurababbleDurableObjectTest < DurababbleTestCase
       []
     end
 
-    # drain_object_inbox unconditionally releases the unified object lease in its
-    # ensure block; doubles that don't model the lease return false to no-op it.
+    # The executor drains inside an ephemeral residency host, which claims the
+    # unified object lease before the loop and evicts (releasing it) after.
+    # Doubles that don't model leases answer with the requested worker so the
+    # host's ownership assertion passes, and no-op the release.
+    def claim_object_lease(worker_id:, **) = { "worker_id" => worker_id }
     def release_object_lease(**) = false
   end
 
@@ -106,8 +109,10 @@ class DurababbleDurableObjectTest < DurababbleTestCase
       @retried << [command_id, error, worker_id, ready_at]
     end
 
-    # See EmptyMailboxStore: drain_object_inbox releases the lease in its ensure
-    # block, so even doubles that don't model leases must answer the call.
+    # See EmptyMailboxStore: the drain runs inside an ephemeral residency host
+    # that claims the lease before the loop and evicts it after, so doubles must
+    # answer both calls even when they don't model leases.
+    def claim_object_lease(worker_id:, **) = { "worker_id" => worker_id }
     def release_object_lease(**) = false
   end
 
@@ -171,22 +176,34 @@ class DurababbleDurableObjectTest < DurababbleTestCase
   end
 
   class QueryRoutingStore
-    attr_reader :object_state_reads, :client, :claims, :releases
-    attr_accessor :local_worker_id, :local_transient_handler
+    attr_reader :object_state_reads, :client, :claims, :releases, :activations
+    attr_accessor :local_worker_id, :local_transient_handler, :local_stream_host
 
-    def initialize(lease: nil, messages: [], state: { "value" => "local" }, client: QueryRoutingClient.new)
+    def initialize(lease: nil, messages: [], state: { "value" => "local" }, client: QueryRoutingClient.new, activation_owner: nil)
       @lease = lease
       @messages = messages
       @state = state
       @client = client
+      @activation_owner = activation_owner
       @object_state_reads = 0
       @claims = []
       @releases = []
+      @activations = []
       @local_worker_id = nil
       @local_transient_handler = nil
+      @local_stream_host = nil
     end
 
     def current_object_lease(_object_type, _object_id) = @lease
+
+    # Models the scheduler activating the object: once a client upserts an
+    # activation, a worker claims the per-object lease, so the next poll finds an
+    # owner. When no `activation_owner` is configured, the lease never appears and
+    # `pull_object_owner` times out into `NoActiveLease`.
+    def upsert_target_activation(**kwargs)
+      @activations << kwargs
+      @lease ||= @activation_owner
+    end
 
     def claim_object_lease(worker_pool:, object_type:, object_id:, worker_id:, lease_seconds:)
       @claims << { worker_pool:, object_type:, object_id:, worker_id:, lease_seconds: }
@@ -231,15 +248,6 @@ class DurababbleDurableObjectTest < DurababbleTestCase
     end
 
     def rpc_client_factory = ->(worker_id) { @clients.fetch(worker_id) }
-  end
-
-  # Models a store where the caller-local lease claim always loses the race
-  # (another worker grabbed ownership between the lease read and the claim).
-  class ClaimRaceStore < QueryRoutingStore
-    def claim_object_lease(**kwargs)
-      @claims << kwargs
-      nil
-    end
   end
 
   class LeaseLossStore
@@ -291,6 +299,41 @@ class DurababbleDurableObjectTest < DurababbleTestCase
 
     expose def boom
       start_workflow(Object, nil)
+    end
+  end
+
+  # Records every lifecycle hook and command/query body on a class-level log so
+  # residency tests can prove the warm-instance contract end to end: on_create /
+  # on_load fires exactly once before the first op, the resident instance is
+  # reused across follow-up ops (no reload), and on_destroy fires on handoff.
+  class LifecycleTestObject < Durababble::DurableObject
+    object_type "lifecycle_test_object"
+
+    class << self
+      attr_accessor :events
+
+      def record(event, id)
+        (self.events ||= []) << [event, id]
+      end
+    end
+
+    def initialize_state
+      { "count" => 0 }
+    end
+
+    def on_create = self.class.record(:on_create, durable_id)
+    def on_load = self.class.record(:on_load, durable_id)
+    def on_destroy = self.class.record(:on_destroy, durable_id)
+
+    expose_command def bump
+      self.class.record(:bump_body, durable_id)
+      update_state({ "count" => current_state.fetch("count") + 1 })
+      current_state.fetch("count")
+    end
+
+    expose def count
+      self.class.record(:count_query, durable_id)
+      current_state.fetch("count")
     end
   end
 
@@ -726,6 +769,7 @@ class DurababbleDurableObjectTest < DurababbleTestCase
     test "does not reinitialize persisted nil durable object state with #{backend.name}" do
       with_durababble_store(backend, "nil_object_state") do |store|
         store.save_object_state(object_type: PersistedNilStateObject.object_type, object_id: "nil-state", state: nil)
+        make_resident_node(store, PersistedNilStateObject, worker_id: "nil-state-node")
 
         assert_nil PersistedNilStateObject.handle("nil-state", store:).snapshot
       end
@@ -984,17 +1028,18 @@ class DurababbleDurableObjectTest < DurababbleTestCase
     assert_equal Durababble::DurableObjectRef::TRANSIENT_ROUTE_ATTEMPTS, store.client.calls.length
   end
 
-  test "claims a caller-local lease with the store's configured local_worker_id" do
-    store = QueryRoutingStore.new(lease: nil, state: { "value" => "local" })
+  test "a no-host process never claims a caller-local lease; it activate-poll-routes the read to the owner" do
+    store = QueryRoutingStore.new(
+      lease: nil,
+      client: QueryRoutingClient.new(result: "routed-value"),
+      activation_owner: { "worker_id" => "owner-node", "locked_until" => Time.now + 30 },
+    )
     store.local_worker_id = "claimer-node"
 
-    assert_equal "local", QueryRoutingObject.handle("object-1", store:).value
-    assert_equal 1, store.claims.length
-    assert_equal "claimer-node", store.claims.first.fetch(:worker_id)
-    assert_equal(
-      [{ object_type: QueryRoutingObject.object_type, object_id: "object-1", worker_id: "claimer-node" }],
-      store.releases,
-    )
+    assert_equal "routed-value", QueryRoutingObject.handle("object-1", store:).value
+    assert_empty store.claims
+    assert_empty store.releases
+    assert_equal 1, store.activations.length
   end
 
   test "a no-owner read in a residency-host process claims the lease, becomes the resident owner, and stays resident" do
@@ -1008,7 +1053,7 @@ class DurababbleDurableObjectTest < DurababbleTestCase
       renew_interval: 1.0,
       objects: [QueryRoutingObject],
     )
-    with_local_stream_host(host) do
+    with_local_stream_host(store, host) do
       assert_equal "resident-value", QueryRoutingObject.handle("object-1", store:).value
       assert_equal 1, store.claims.length
       assert_equal "claimer-node", store.claims.first.fetch(:worker_id)
@@ -1017,8 +1062,12 @@ class DurababbleDurableObjectTest < DurababbleTestCase
     end
   end
 
-  test "a no-owner read falls back to a transient claim-read-release when the local host owns a different worker id" do
-    store = QueryRoutingStore.new(lease: nil, state: { "value" => "fallback-value" })
+  test "a residency host owned by a different worker id does not claim locally; it activate-poll-routes to the owner" do
+    store = QueryRoutingStore.new(
+      lease: nil,
+      client: QueryRoutingClient.new(result: "routed-value"),
+      activation_owner: { "worker_id" => "owner-node", "locked_until" => Time.now + 30 },
+    )
     store.local_worker_id = "claimer-node"
     host = Durababble::ObjectStreamHost.new(
       store:,
@@ -1028,20 +1077,21 @@ class DurababbleDurableObjectTest < DurababbleTestCase
       renew_interval: 1.0,
       objects: [QueryRoutingObject],
     )
-    with_local_stream_host(host) do
-      assert_equal "fallback-value", QueryRoutingObject.handle("object-1", store:).value
-      assert_equal 1, store.claims.length
-      assert_equal "claimer-node", store.claims.first.fetch(:worker_id)
-      assert_equal(
-        [{ object_type: QueryRoutingObject.object_type, object_id: "object-1", worker_id: "claimer-node" }],
-        store.releases,
-      )
+    with_local_stream_host(store, host) do
+      assert_equal "routed-value", QueryRoutingObject.handle("object-1", store:).value
+      assert_empty store.claims
+      assert_empty store.releases
+      assert_equal 1, store.activations.length
       refute host.holds?(worker_pool: "default", object_type: QueryRoutingObject.object_type, object_id: "object-1")
     end
   end
 
-  test "a no-owner read falls back to a synthesized transient worker id when the store has no local worker id" do
-    store = QueryRoutingStore.new(lease: nil, state: { "value" => "synth-value" })
+  test "a residency host with no store-local worker id does not claim locally; it activate-poll-routes to the owner" do
+    store = QueryRoutingStore.new(
+      lease: nil,
+      client: QueryRoutingClient.new(result: "routed-value"),
+      activation_owner: { "worker_id" => "owner-node", "locked_until" => Time.now + 30 },
+    )
     store.local_worker_id = nil
     host = Durababble::ObjectStreamHost.new(
       store:,
@@ -1051,30 +1101,34 @@ class DurababbleDurableObjectTest < DurababbleTestCase
       renew_interval: 1.0,
       objects: [QueryRoutingObject],
     )
-    with_local_stream_host(host) do
-      assert_equal "synth-value", QueryRoutingObject.handle("object-1", store:).value
-      assert_equal 1, store.claims.length
-      assert_match(/\Adurababble-local-query-/, store.claims.first.fetch(:worker_id))
-      assert_equal 1, store.releases.length
+    with_local_stream_host(store, host) do
+      assert_equal "routed-value", QueryRoutingObject.handle("object-1", store:).value
+      assert_empty store.claims
+      assert_equal 1, store.activations.length
       refute host.holds?(worker_pool: "default", object_type: QueryRoutingObject.object_type, object_id: "object-1")
     end
   end
 
   test "rejects starting a workflow from within an exposed query" do
     store = QueryRoutingStore.new(lease: nil, state: { "value" => "initial" })
+    make_resident_node(store, QueryStartsWorkflowObject, worker_id: "query-node")
 
     assert_raises_matching(Durababble::Error, /cannot start workflows from an exposed query/) do
       QueryStartsWorkflowObject.handle("object-1", store:).boom
     end
   end
 
-  test "raises no-active-owner when a caller-local lease claim loses the race" do
-    store = ClaimRaceStore.new(lease: nil, state: { "value" => "local" })
+  test "a no-owner read raises NoActiveLease after the activate-poll-route window when no worker ever claims" do
+    store = QueryRoutingStore.new(lease: nil, activation_owner: nil)
+    store.local_worker_id = nil
 
-    assert_raises_matching(Durababble::WorkflowRpc::NoActiveLease, /no active owner/) do
-      QueryRoutingObject.handle("object-1", store:).value
+    with_stream_pull_tunables(timeout: 0.2, poll_interval: 0.02, reupsert_interval: 0.1) do
+      assert_raises_matching(Durababble::WorkflowRpc::NoActiveLease, /no worker established ownership/) do
+        QueryRoutingObject.handle("object-1", store:).value
+      end
     end
-    assert_equal Durababble::DurableObjectRef::TRANSIENT_ROUTE_ATTEMPTS, store.claims.length
+    refute_empty store.activations
+    assert_empty store.claims
   end
 
   test "refreshes object ownership once when a transient RPC reports a stale lease" do
@@ -1112,7 +1166,7 @@ class DurababbleDurableObjectTest < DurababbleTestCase
     assert_equal "owner-node", store.current_object_lease(QueryRoutingObject.object_type, "object-1").fetch("worker_id")
   end
 
-  test "serves a local exposed query when an unavailable short-lived owner releases before retry" do
+  test "becomes the resident owner when an unavailable short-lived owner releases before retry" do
     client = QueryRoutingClient.new(error: Durababble::WorkflowRpc::NodeUnavailable.new("raw worker unavailable"))
     store = HandoffRoutingStore.new(
       leases: [
@@ -1123,15 +1177,28 @@ class DurababbleDurableObjectTest < DurababbleTestCase
         "raw-worker" => client,
       },
     )
-
-    assert_equal "local", QueryRoutingObject.handle("object-1", store:).value
-    assert_equal 1, client.calls.length
-    assert_equal 1, store.object_state_reads
-    assert_equal 1, store.claims.length
-    assert_equal(
-      [{ object_type: QueryRoutingObject.object_type, object_id: "object-1", worker_id: store.claims.first.fetch(:worker_id) }],
-      store.releases,
+    store.local_worker_id = "claimer-node"
+    host = Durababble::ObjectStreamHost.new(
+      store:,
+      worker_id: "claimer-node",
+      node_id: "claimer-node",
+      lease_seconds: 30,
+      renew_interval: 1.0,
+      objects: [QueryRoutingObject],
     )
+
+    # The first owner is unavailable and its lease then disappears, so the retry
+    # finds no owner. With a residency host this process claims the lease and
+    # serves the read from its own resident instance — never a throwaway. The
+    # lease is retained (sticky) so the next read reuses the warm instance.
+    with_local_stream_host(store, host) do
+      assert_equal "local", QueryRoutingObject.handle("object-1", store:).value
+      assert_equal 1, client.calls.length
+      assert_equal 1, store.claims.length
+      assert_equal "claimer-node", store.claims.first.fetch(:worker_id)
+      assert_empty store.releases
+      assert host.holds?(worker_pool: "default", object_type: QueryRoutingObject.object_type, object_id: "object-1")
+    end
   end
 
   test "reroutes an exposed query when an unavailable owner has handed off" do
@@ -1155,26 +1222,33 @@ class DurababbleDurableObjectTest < DurababbleTestCase
     assert_empty store.claims
   end
 
-  test "claims an object lease before serving a caller-local exposed query" do
-    store = QueryRoutingStore.new(
-      lease: nil,
-      state: { "value" => "local" },
+  test "a residency host claims the object lease with the caller's worker pool and stays resident" do
+    store = QueryRoutingStore.new(lease: nil, state: { "value" => "local" })
+    store.local_worker_id = "claimer-node"
+    host = Durababble::ObjectStreamHost.new(
+      store:,
+      worker_id: "claimer-node",
+      node_id: "claimer-node",
+      lease_seconds: 30,
+      renew_interval: 1.0,
+      objects: [QueryRoutingObject],
     )
 
-    assert_equal "seen:local", QueryRoutingObject.handle("object-1", store:, worker_pool: "priority").value(prefix: "seen")
-    assert_equal 1, store.object_state_reads
-    assert_equal 1, store.claims.length
-    assert_equal "priority", store.claims.first.fetch(:worker_pool)
-    assert_equal QueryRoutingObject.object_type, store.claims.first.fetch(:object_type)
-    assert_equal "object-1", store.claims.first.fetch(:object_id)
-    assert_equal 30, store.claims.first.fetch(:lease_seconds)
-    assert_equal(
-      [{ object_type: QueryRoutingObject.object_type, object_id: "object-1", worker_id: store.claims.first.fetch(:worker_id) }],
-      store.releases,
-    )
+    with_local_stream_host(store, host) do
+      assert_equal "seen:local", QueryRoutingObject.handle("object-1", store:, worker_pool: "priority").value(prefix: "seen")
+      assert_equal 1, store.claims.length
+      assert_equal "priority", store.claims.first.fetch(:worker_pool)
+      assert_equal QueryRoutingObject.object_type, store.claims.first.fetch(:object_type)
+      assert_equal "object-1", store.claims.first.fetch(:object_id)
+      assert_equal 30, store.claims.first.fetch(:lease_seconds)
+      assert_equal "claimer-node", store.claims.first.fetch(:worker_id)
+      # The resident read retains the lease (sticky) instead of releasing it.
+      assert_empty store.releases
+      assert host.holds?(worker_pool: "priority", object_type: QueryRoutingObject.object_type, object_id: "object-1")
+    end
   end
 
-  test "serves caller-local object queries even when a mailbox head is pending" do
+  test "a resident read serves object queries even when a mailbox head is pending" do
     store = QueryRoutingStore.new(
       lease: nil,
       messages: [
@@ -1187,14 +1261,24 @@ class DurababbleDurableObjectTest < DurababbleTestCase
       ],
       state: { "value" => "persisted" },
     )
+    store.local_worker_id = "claimer-node"
+    host = Durababble::ObjectStreamHost.new(
+      store:,
+      worker_id: "claimer-node",
+      node_id: "claimer-node",
+      lease_seconds: 30,
+      renew_interval: 1.0,
+      objects: [QueryRoutingObject],
+    )
 
-    # No node owns the object and this process has no residency host, so the read
-    # claims the lease, materializes a throwaway, serves the persisted state, and
-    # releases. A pending mailbox head no longer blocks the read.
-    assert_equal "persisted", QueryRoutingObject.handle("object-1", store:).value
-    assert_equal 1, store.object_state_reads
-    assert_equal 1, store.claims.length
-    assert_equal 1, store.releases.length
+    # No node owns the object, so this process claims the lease and serves the
+    # read from its resident instance. A pending mailbox head does not block it.
+    with_local_stream_host(store, host) do
+      assert_equal "persisted", QueryRoutingObject.handle("object-1", store:).value
+      assert_equal 1, store.claims.length
+      assert_empty store.releases
+      assert host.holds?(worker_pool: "default", object_type: QueryRoutingObject.object_type, object_id: "object-1")
+    end
   end
 
   test "durable object commands deliver through the persisted mailbox worker pool" do
@@ -1244,6 +1328,7 @@ class DurababbleDurableObjectTest < DurababbleTestCase
         store.claim_object_lease(worker_pool: "default", object_type: ReadGateObject.object_type, object_id: "object-1", worker_id: "owner-node", lease_seconds: 30)
         store.claim_target_activation(worker_id: "owner-node", lease_seconds: 30, target_kinds: ["object"], target_types: [ReadGateObject.object_type])
         store.claim_object_command(command_id: message_id, worker_id: "owner-node", lease_seconds: 30)
+        publish_owner_residency_host(store, ReadGateObject)
         handler = Durababble::DurableObjectTransientHandler.new(store:, objects: [ReadGateObject], node_id: "owner-node")
         request = Class.new do
           attr_reader :class_name
@@ -1285,6 +1370,11 @@ class DurababbleDurableObjectTest < DurababbleTestCase
           ready_at: Time.now,
         )
         store.claim_target_activation(worker_id: "owner-node", lease_seconds: 30, target_kinds: ["object"], target_types: [ReadGateObject.object_type])
+        # The host runs against the real store (its lease ops never touch
+        # `current_object_lease`), but is published so `LeaseLossStore` delegates
+        # the read to it. The lease-loss is triggered by the handler's own
+        # post-read `current_object_lease` check, not by the host.
+        publish_owner_residency_host(store, ReadGateObject)
         handler = Durababble::DurableObjectTransientHandler.new(store: LeaseLossStore.new(store, worker_id: "owner-node"), objects: [ReadGateObject], node_id: "owner-node")
         request = Class.new do
           attr_reader :class_name
@@ -1314,6 +1404,7 @@ class DurababbleDurableObjectTest < DurababbleTestCase
       with_durababble_store(backend, "durable_object_rpc_request_read") do |store|
         store.save_object_state(object_type: ReadGateObject.object_type, object_id: "object-1", state: { "value" => "persisted" })
         store.claim_object_lease(worker_pool: "priority", object_type: ReadGateObject.object_type, object_id: "object-1", worker_id: "owner-node", lease_seconds: 30)
+        publish_owner_residency_host(store, ReadGateObject)
         handler = Durababble::DurableObjectTransientHandler.new(
           store:,
           objects: { ReadGateObject.object_type => ReadGateObject },
@@ -1372,6 +1463,7 @@ class DurababbleDurableObjectTest < DurababbleTestCase
           ready_at: Time.now,
         )
         store.claim_target_activation(worker_id: "owner-node", lease_seconds: 30, target_kinds: ["object"], target_types: [ReadGateObject.object_type])
+        publish_owner_residency_host(store, ReadGateObject)
         handler = Durababble::DurableObjectTransientHandler.new(store:, objects: [ReadGateObject], node_id: "owner-node")
         request = Class.new do
           attr_reader :class_name
@@ -1398,6 +1490,28 @@ class DurababbleDurableObjectTest < DurababbleTestCase
       end
     end
 
+    test "owner-local transient handler raises StaleLease when residency moved out mid-call with #{backend.name}" do
+      with_durababble_store(backend, "durable_object_residency_moved") do |store|
+        store.save_object_state(object_type: ReadGateObject.object_type, object_id: "object-1", state: { "value" => "persisted" })
+        store.claim_object_lease(worker_pool: "default", object_type: ReadGateObject.object_type, object_id: "object-1", worker_id: "owner-node", lease_seconds: 30)
+        # The lease still names owner-node, so the pre-read ownership check passes,
+        # but no residency host is published — modelling the resident instance
+        # having been evicted out from under the handler. `invoke_query` must
+        # surface StaleLease so the caller re-resolves the owner rather than
+        # serving a throwaway snapshot.
+        handler = Durababble::DurableObjectTransientHandler.new(store:, objects: [ReadGateObject], node_id: "owner-node")
+        request = Durababble::Rpc::Messages::TransientRequest.new(
+          worker_pool: "default",
+          class_name: ReadGateObject.object_type,
+          durable_object_id: "object-1",
+          method: "value",
+        )
+        assert_raises_matching(Durababble::WorkflowRpc::StaleLease, /no longer resident on owner-node/) do
+          handler.call(request:, args: { "args" => [], "kwargs" => {} })
+        end
+      end
+    end
+
     test "runs exposed object asks on a worker and leaves caller-side state untouched with #{backend.name}" do
       with_durababble_store(backend, "durable_object_api") do |store|
         worker = object_worker(store, ApiTestAccount)
@@ -1417,6 +1531,52 @@ class DurababbleDurableObjectTest < DurababbleTestCase
         assert_equal(500, ApiTestAccount.at("acct-1", store:).balance)
       ensure
         caller&.fetch(:thread)&.kill if caller&.fetch(:thread)&.alive?
+      end
+    end
+
+    test "materializes a no-owner object once via on_create before the command, then warm-reuses it for follow-up ops with #{backend.name}" do
+      with_durababble_store(backend, "lifecycle_warm") do |store|
+        LifecycleTestObject.events = []
+        worker = object_worker(store, LifecycleTestObject)
+
+        assert_equal(1, run_object_command(worker, backend, LifecycleTestObject, "obj-1", [:bump]))
+        # A fresh object materializes via on_create exactly once, before the body —
+        # never on_load, never a transient throwaway.
+        assert_equal([[:on_create, "obj-1"], [:bump_body, "obj-1"]], LifecycleTestObject.events)
+
+        assert_equal(2, run_object_command(worker, backend, LifecycleTestObject, "obj-1", [:bump]))
+        # The second command reuses the warm resident instance: no reload.
+        assert_equal(
+          [[:on_create, "obj-1"], [:bump_body, "obj-1"], [:bump_body, "obj-1"]],
+          LifecycleTestObject.events,
+        )
+
+        # A same-node query is served by that same warm instance — still no reload.
+        assert_equal(2, LifecycleTestObject.at("obj-1", store:).count)
+        assert_equal(
+          [[:on_create, "obj-1"], [:bump_body, "obj-1"], [:bump_body, "obj-1"], [:count_query, "obj-1"]],
+          LifecycleTestObject.events,
+        )
+      end
+    end
+
+    test "a fresh resident node loads a persisted object via on_load before serving a read with #{backend.name}" do
+      with_durababble_store(backend, "lifecycle_load") do |store|
+        store.save_object_state(object_type: LifecycleTestObject.object_type, object_id: "obj-1", state: { "count" => 7 })
+        LifecycleTestObject.events = []
+        make_resident_node(store, LifecycleTestObject, worker_id: "reader-node")
+
+        # No owner yet: the read claims the lease and materializes the persisted
+        # object via on_load (never on_create), exactly once, before the query.
+        assert_equal(7, LifecycleTestObject.at("obj-1", store:).count)
+        assert_equal([[:on_load, "obj-1"], [:count_query, "obj-1"]], LifecycleTestObject.events)
+
+        # The instance stays warm: a second read reuses it with no reload.
+        assert_equal(7, LifecycleTestObject.at("obj-1", store:).count)
+        assert_equal(
+          [[:on_load, "obj-1"], [:count_query, "obj-1"], [:count_query, "obj-1"]],
+          LifecycleTestObject.events,
+        )
       end
     end
 
@@ -1490,6 +1650,7 @@ class DurababbleDurableObjectTest < DurababbleTestCase
             current_state
           end
         end
+        make_resident_node(store, unsafe_object, worker_id: "unsafe-node")
         object = unsafe_object.handle("object-1", store:)
 
         assert_raises_matching(Durababble::Error, /cannot update durable object state from an exposed query/) do
@@ -1797,9 +1958,14 @@ class DurababbleDurableObjectTest < DurababbleTestCase
         CloudflareKvCoordinatorExample.tell("namespace", :put, "feature:enabled", true, store:, idempotency_key: "kv-put-1")
         wait_for_object_activation(CloudflareKvCoordinatorExample, "namespace")
         assert_equal(1, worker.run_until_idle)
+        # The worker keeps the object warm (sticky lease). Model that owner going
+        # away so a fresh reader process must become the resident owner by loading
+        # the persisted state — exercising the no-owner read path end to end.
+        store.local_stream_host.evict_all!
 
         reopened = Durababble::Store.connect(database_url: backend.database_url, schema:)
         begin
+          make_resident_node(reopened, CloudflareKvCoordinatorExample, worker_id: "kv-reader")
           kv = CloudflareKvCoordinatorExample.at("namespace", store: reopened)
           assert_equal(true, kv.get("feature:enabled"))
           assert_match(/\Adurababble:v1:object:cloudflare_kv_coordinator_example:namespace:command:/, kv.version_for("feature:enabled"))
@@ -1850,19 +2016,67 @@ class DurababbleDurableObjectTest < DurababbleTestCase
 
   private
 
-  # Publishes `host` as the process-local residency host for the block, then
+  # Publishes `host` as the store-local residency host for the block, then
   # restores the previous value and stops the host's renewal task on the way out.
-  def with_local_stream_host(host)
-    previous = Durababble.local_stream_host
-    Durababble.local_stream_host = host
+  def with_local_stream_host(store, host)
+    previous = store.local_stream_host
+    store.local_stream_host = host
     yield
   ensure
-    Durababble.local_stream_host = previous
+    store.local_stream_host = previous
     host.stop!
   end
 
+  # Temporarily shrink the activate-poll-route tunables on `DurableObjectRef` so
+  # a no-owner query resolves (or times out) in milliseconds instead of blocking
+  # for the full production window. Restores the originals in an ensure.
+  def with_stream_pull_tunables(timeout:, poll_interval:, reupsert_interval:)
+    klass = Durababble::DurableObjectRef
+    original_timeout = klass.send(:remove_const, :STREAM_PULL_TIMEOUT)
+    original_poll = klass.send(:remove_const, :STREAM_PULL_POLL_INTERVAL)
+    original_upsert = klass.send(:remove_const, :STREAM_PULL_REUPSERT_INTERVAL)
+    klass.const_set(:STREAM_PULL_TIMEOUT, timeout)
+    klass.const_set(:STREAM_PULL_POLL_INTERVAL, poll_interval)
+    klass.const_set(:STREAM_PULL_REUPSERT_INTERVAL, reupsert_interval)
+    yield
+  ensure
+    klass.send(:remove_const, :STREAM_PULL_TIMEOUT)
+    klass.const_set(:STREAM_PULL_TIMEOUT, original_timeout)
+    klass.send(:remove_const, :STREAM_PULL_POLL_INTERVAL)
+    klass.const_set(:STREAM_PULL_POLL_INTERVAL, original_poll)
+    klass.send(:remove_const, :STREAM_PULL_REUPSERT_INTERVAL)
+    klass.const_set(:STREAM_PULL_REUPSERT_INTERVAL, original_upsert)
+  end
+
   def object_worker(store, *objects)
+    # `Worker.new` installs a synchronous (reactor-free) residency host on the
+    # store at construction, so an in-process query/command driven via `tick`
+    # resolves through the owned path to the one warm resident instance instead
+    # of a transient throwaway load. The host's renewal task no-ops without a
+    # reactor, and the per-test store is dropped at the end of the block.
     Durababble::Worker.new(store:, workflows: {}, objects:, worker_id: "object-worker", lease_seconds: 30, migrate: false)
+  end
+
+  # Publishes a residency host whose worker id matches `node_id` onto `store`, so
+  # an owner-routed transient handler (also keyed to `node_id`) resolves to the
+  # host's resident instance. The handler raises `StaleLease` when no matching
+  # host is wired, so owner-local handler tests must publish one first.
+  def publish_owner_residency_host(store, *objects, node_id: "owner-node", lease_seconds: 30)
+    host = Durababble::ObjectStreamHost.new(store:, worker_id: node_id, node_id:, objects:, lease_seconds:)
+    store.local_stream_host = host
+    host
+  end
+
+  # Constructs a `Worker` bound to `store`, which installs a synchronous
+  # (reactor-free) residency node — worker id + host + transient handler — onto
+  # the store at construction. An in-process query on a no-owner object then
+  # claims the lease and materializes the one warm resident instance locally
+  # (running on_create/on_load) instead of routing to a remote owner over RPC.
+  # Used by query/example tests that drive the public API without a running RPC
+  # server. The host's renewal task no-ops without a reactor, and the per-test
+  # store is dropped at block end.
+  def make_resident_node(store, *objects, worker_id:, lease_seconds: 30)
+    Durababble::Worker.new(store:, workflows: {}, objects:, worker_id:, lease_seconds:, migrate: false)
   end
 
   def wake_inbox(store, object_id, object_type: AlarmTestObject.object_type)
@@ -2158,28 +2372,23 @@ class DurababbleDurableObjectTest < DurababbleTestCase
     assert_equal(1, client.calls.size)
   end
 
-  test "open_object_stream self-routes through Durababble.local_stream_host when no lease exists" do
-    # Drives the `elsif host = Durababble.local_stream_host` branch — no live
+  test "open_object_stream self-routes through the store's local_stream_host when no lease exists" do
+    # Drives the `elsif (host = @store.local_stream_host)` branch — no live
     # lease in the store, but this process is a worker, so the router self-
     # routes to the local host's RPC server.
     client = ScriptedRpcClient.new([[{ "tick" => 1 }]])
-    store_obj = Object.new
-    store_obj.define_singleton_method(:current_object_lease) { |_t, _i| nil }
-    store_obj.define_singleton_method(:rpc_client_factory) { ->(_a) { client } }
     fake_host = Object.new
     fake_host.define_singleton_method(:worker_id) { "host-self@127.0.0.1:9" }
     fake_host.define_singleton_method(:worker_pool) { "default" }
+    store_obj = Object.new
+    store_obj.define_singleton_method(:current_object_lease) { |_t, _i| nil }
+    store_obj.define_singleton_method(:rpc_client_factory) { ->(_a) { client } }
+    store_obj.define_singleton_method(:local_stream_host) { fake_host }
     ref = Durababble::DurableObjectRef.new(RouterStreamObject, "obj-1", store: store_obj)
 
-    previous = Durababble.local_stream_host
-    Durababble.local_stream_host = fake_host
-    begin
-      stream = ref.send(:open_object_stream, :ticks, args: [], kwargs: {})
-      assert_equal([{ "tick" => 1 }], stream.to_a)
-      assert_equal(1, client.calls.size)
-      assert_equal("default", client.calls.first[:worker_pool])
-    ensure
-      Durababble.local_stream_host = previous
-    end
+    stream = ref.send(:open_object_stream, :ticks, args: [], kwargs: {})
+    assert_equal([{ "tick" => 1 }], stream.to_a)
+    assert_equal(1, client.calls.size)
+    assert_equal("default", client.calls.first[:worker_pool])
   end
 end

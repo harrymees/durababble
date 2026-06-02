@@ -163,7 +163,10 @@ class DurababbleWorkflowHandleRpcTest < DurababbleTestCase
     test "records workflow-to-durable-object handle RPCs as ordered workflow history with #{backend.name}" do
       with_durababble_store(backend, "workflow_handle_object_rpc") do |store|
         workflow_id = store.enqueue_workflow(name: HandleRpcObjectCaller.workflow_name, input: { "object_id" => "counter-1" })
-        run = resume_with_worker(backend, HandleRpcObjectCaller, workflow_id, objects: [HandleRpcCounter])
+        # This workflow runs an in-workflow object query (`counter.count`), which
+        # routes over RPC to the lease owner, so the worker must own the lease
+        # under an address-bearing id — start it with an RPC server.
+        run = resume_with_worker(backend, HandleRpcObjectCaller, workflow_id, objects: [HandleRpcCounter], start: true)
 
         assert_equal "completed", run.status
         assert_equal(
@@ -235,6 +238,7 @@ class DurababbleWorkflowHandleRpcTest < DurababbleTestCase
         assert_equal "completed", recovered.status
         assert_equal 1, recovered.result
         assert_equal 1, store.inbox_messages_for(target_kind: "object", target_type: HandleRpcCounter.object_type, target_id: "counter-recovery").length
+        make_objects_resident(store)
         assert_equal 1, HandleRpcCounter.at("counter-recovery", store:).count
       end
     end
@@ -255,6 +259,7 @@ class DurababbleWorkflowHandleRpcTest < DurababbleTestCase
         assert_equal "completed", recovered.status
         assert_equal 1, recovered.result
         assert_equal 1, store.inbox_messages_for(target_kind: "object", target_type: HandleRpcCounter.object_type, target_id: "counter-step-replay").length
+        make_objects_resident(store)
         assert_equal 1, HandleRpcCounter.at("counter-step-replay", store:).count
       end
     end
@@ -395,6 +400,10 @@ class DurababbleWorkflowHandleRpcTest < DurababbleTestCase
         steps = store.steps_for(workflow_id)
         assert_equal ["handle_rpc:object:handle_rpc_counter:add"] * 4, steps.map { |step| step.fetch("name") }
         assert_equal ["completed"] * 4, steps.map { |step| step.fetch("status") }
+        # The tick worker held these leases but never released them on close;
+        # free them so the residency read below can claim each object locally.
+        store.steal_expired_leases!(now: Time.now + 61)
+        make_objects_resident(store)
         object_ids.each_with_index do |object_id, index|
           assert_equal index + 1, HandleRpcCounter.at(object_id, store:).count
           assert_equal 1, store.inbox_messages_for(target_kind: "object", target_type: HandleRpcCounter.object_type, target_id: object_id).length
@@ -426,7 +435,7 @@ class DurababbleWorkflowHandleRpcTest < DurababbleTestCase
 
   private
 
-  def resume_with_worker(backend, workflow_class, workflow_id, workflows: {}, objects: [], crash_after: nil)
+  def resume_with_worker(backend, workflow_class, workflow_id, workflows: {}, objects: [], crash_after: nil, start: false)
     worker_store = Durababble::Store.connect(database_url: backend.database_url, schema:)
     caller_store = Durababble::Store.connect(database_url: backend.database_url, schema:)
     target_worker_id = "handle-rpc-target-worker-#{workflow_id}"
@@ -438,13 +447,20 @@ class DurababbleWorkflowHandleRpcTest < DurababbleTestCase
     )
     raise Durababble::LeaseConflict, "workflow #{workflow_id} is leased by another worker" unless claimed
 
+    # By default the worker drains synchronously via `tick` on this thread, which
+    # processes a multi-object fan-out strictly sequentially over one connection.
+    # Pass `start: true` when the caller workflow runs an in-workflow object
+    # *query*: a query routes over RPC to the lease owner, so the worker must own
+    # the lease under an address-bearing id (only `start` boots the RPC server).
     worker = Durababble::Worker.new(
       store: worker_store,
       workflows:,
       objects:,
       worker_id: target_worker_id,
+      poll_interval: 0.01,
       migrate: false,
     )
+    worker.start if start
     queue = Queue.new
     caller = Thread.new do
       result = Durababble::Engine.new(
@@ -460,7 +476,7 @@ class DurababbleWorkflowHandleRpcTest < DurababbleTestCase
 
     deadline = Time.now + 20
     while queue.empty?
-      worker.tick
+      worker.tick unless start
       raise "workflow resume did not finish before timeout" if Time.now >= deadline
 
       sleep(0.01)
@@ -472,6 +488,7 @@ class DurababbleWorkflowHandleRpcTest < DurababbleTestCase
     value
   ensure
     caller&.kill if caller&.alive?
+    worker&.shutdown(timeout: 5) if start
     begin
       caller_store&.close
     rescue StandardError
@@ -482,5 +499,19 @@ class DurababbleWorkflowHandleRpcTest < DurababbleTestCase
     rescue StandardError
       nil
     end
+  end
+
+  # Install synchronous (reactor-free) object residency on `store` so a bare
+  # `HandleRpcCounter.at(id, store:)` read claims the free lease locally and
+  # materializes the object from its persisted state — the no-owner read path.
+  # Used after a worker has shut down or its lease has been stolen/released.
+  def make_objects_resident(store)
+    Durababble::Worker.new(
+      store:,
+      objects: [HandleRpcCounter],
+      worker_id: "handle-rpc-reader-#{SecureRandom.hex(4)}",
+      migrate: false,
+    )
+    nil
   end
 end

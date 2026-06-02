@@ -43,6 +43,12 @@ class DurababbleWorkerObjectActivationTest < DurababbleTestCase
   # for the worker's branches; the recorded `events` list is the contract.
   class RecordingObjectStore
     attr_reader :events, :completed_activations, :rearmed_activations, :reconciled_activations, :deliveries
+    # The `Worker` constructor publishes its residency trio onto the store, and
+    # the activation executor drains against that warm host — so the lease is
+    # held sticky past the drain (spec: an object's lease is the residency token,
+    # held continuously rather than released after each command drain) rather
+    # than released on the way out.
+    attr_accessor :local_worker_id, :local_transient_handler, :local_stream_host
 
     def initialize(claim_result: :win, messages: nil, current_lease: nil)
       @events = []
@@ -53,6 +59,9 @@ class DurababbleWorkerObjectActivationTest < DurababbleTestCase
       @rearmed_activations = []
       @reconciled_activations = []
       @deliveries = []
+      @local_worker_id = nil
+      @local_transient_handler = nil
+      @local_stream_host = nil
     end
 
     def migrate! = (@events << :migrate!)
@@ -127,7 +136,7 @@ class DurababbleWorkerObjectActivationTest < DurababbleTestCase
     def retry_object_command(**) = nil
   end
 
-  test "advisory activation eagerly claims the object lease before drain runs and releases on the way out" do
+  test "advisory activation eagerly claims the object lease before drain runs and holds it sticky" do
     store = RecordingObjectStore.new
     worker = build_worker(store)
 
@@ -137,16 +146,16 @@ class DurababbleWorkerObjectActivationTest < DurababbleTestCase
       target_id: "abc",
     )
 
-    # Eager claim must happen before any inbox interaction; release is the last
-    # store call inside drain's ensure block.
+    # Eager claim must happen before any inbox interaction. The drain runs
+    # against this worker's warm residency host, which holds the lease sticky
+    # past the drain (the lease is the residency token, not a per-drain
+    # checkout), so no release fires on the way out.
     claim_index = store.events.index { |event| event[0] == :claim_object_lease }
     inbox_index = store.events.index { |event| event[0] == :claim_inbox_messages }
-    release_index = store.events.index { |event| event[0] == :release_object_lease }
     refute_nil claim_index, "expected claim_object_lease to be invoked"
     refute_nil inbox_index, "expected claim_inbox_messages to be invoked"
-    refute_nil release_index, "expected release_object_lease to be invoked"
     assert_operator claim_index, :<, inbox_index, "claim_object_lease must fire before any inbox claim"
-    assert_operator inbox_index, :<, release_index, "release_object_lease must fire after drain"
+    refute(store.events.any? { |event| event[0] == :release_object_lease }, "lease must stay held sticky past the drain")
   end
 
   test "advisory activation forwards and rearms (not reconciles) when the inbox is empty even though the lease was held" do
@@ -275,9 +284,10 @@ class DurababbleWorkerObjectActivationTest < DurababbleTestCase
     assert_equal 1, store.deliveries.length
     assert_equal 1, store.completed_activations.length
 
-    # But the lease WAS claimed and released — that's the new behavior.
+    # The lease WAS claimed, and the warm host holds it sticky past the empty
+    # drain — it is not released on the way out.
     assert(store.events.any? { |event| event[0] == :claim_object_lease })
-    assert(store.events.any? { |event| event[0] == :release_object_lease })
+    refute(store.events.any? { |event| event[0] == :release_object_lease })
   end
 
   test "object_activation_retry_time falls back to now when no lease row exists" do
@@ -341,17 +351,19 @@ class DurababbleWorkerObjectActivationTest < DurababbleTestCase
           target_id: "abc",
         )
 
-        # Lease was released inside drain's ensure block, so `current_object_lease`
-        # is nil — but the eager claim left a `durable_objects` row behind, which
-        # didn't exist before this call. That row's presence is the strong signal
-        # that ownership was established at some point during processing.
-        assert_nil store.current_object_lease(CounterObject.object_type, "abc")
+        # The eager claim established ownership and the warm host holds the lease
+        # sticky even though the inbox was empty — that is how a no-owner
+        # activation opens an object and brings it resident. The eager claim also
+        # left a `durable_objects` row behind, which didn't exist before this call.
+        current = store.current_object_lease(CounterObject.object_type, "abc")
+        refute_nil current
+        assert_equal "worker-eager", current.fetch("worker_id")
         row = fetch_durable_objects_row(store, CounterObject.object_type, "abc")
         refute_nil row, "expected durable_objects row to be created by eager claim"
       end
     end
 
-    test "with #{backend.name}: advisory activation drains an enqueued command and releases the lease" do
+    test "with #{backend.name}: advisory activation drains an enqueued command and holds the lease sticky" do
       with_durababble_store(backend, "activation_drains") do |store|
         store.enqueue_object_command(
           object_type: CounterObject.object_type,
@@ -375,11 +387,17 @@ class DurababbleWorkerObjectActivationTest < DurababbleTestCase
           target_id: "abc",
         )
 
+        # The activation drained the command and the warm host keeps the lease:
+        # the owner stays resident rather than releasing on the way out.
+        current = store.current_object_lease(CounterObject.object_type, "abc")
+        refute_nil current
+        assert_equal "worker-drain", current.fetch("worker_id")
+
         # `complete_object_command` persists the Data struct as-is (not a hash);
-        # the backends round-trip Ruby objects through `object_state`. Pin the
-        # value through the public ref API rather than relying on shape.
+        # the backends round-trip Ruby objects through `object_state`. The read
+        # routes through the owning worker's published residency (its warm
+        # resident instance) and observes the applied command.
         assert_equal 3, CounterObject.handle("abc", store:).value
-        assert_nil store.current_object_lease(CounterObject.object_type, "abc")
       end
     end
 
@@ -458,10 +476,12 @@ class DurababbleWorkerObjectActivationTest < DurababbleTestCase
           target_id: "abc",
         )
 
-        # Activation took over the expired lease, drained the command, then
-        # released. Final state: lease released, but command effect applied.
+        # Activation took over the expired lease and drained the command; the
+        # recovering worker now holds the lease sticky as the new resident owner.
+        current = store.current_object_lease(CounterObject.object_type, "abc")
+        refute_nil current
+        assert_equal "worker-recovery", current.fetch("worker_id")
         assert_equal 4, CounterObject.handle("abc", store:).value
-        assert_nil store.current_object_lease(CounterObject.object_type, "abc")
       end
     end
   end
