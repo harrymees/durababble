@@ -280,7 +280,7 @@ async function initMarkdown(root) {
   if (_marked) return;
   const markedUrl = vendorUrl(root, 'vendorMarkedUrl', 'https://cdn.jsdelivr.net/npm/marked@15.0.0/+esm');
   const mhUrl = vendorUrl(root, 'vendorMarkedHighlightUrl', 'https://cdn.jsdelivr.net/npm/marked-highlight@2.2.1/+esm');
-  const dpUrl = vendorUrl(root, 'vendorDompurifyUrl', 'https://cdn.jsdelivr.net/npm/dompurify@3.2.4/+esm');
+  const dpUrl = vendorUrl(root, 'vendorDompurifyUrl', 'https://cdn.jsdelivr.net/npm/dompurify@3.5.0/+esm');
 
   const [markedMod, mhMod, dpMod, hljsMod] = await Promise.all([
     import(markedUrl),
